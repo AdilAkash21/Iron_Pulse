@@ -1,0 +1,39 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    working_dir: /app/backend
+    volumes:
+      - .:/app
+      - backend-data:/app/data
+      - backend-artifacts:/app/artifacts
+    environment:
+      ML_UPLOADED_DATA_DIR: /app/data/Uploaded files
+      ML_DATABASE_PATH: /app/data/ml_platform.db
+      ML_DATA_DIR: /app/data
+      ML_ARTIFACTS_DIR: /app/artifacts
+      ML_REPORTS_DIR: /app/artifacts/reports
+      ML_DRIFT_FEED_DIR: /app/data/drift_feed
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')\""]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+    ports:
+      - "8000:8000"
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    environment:
+      VITE_API_PROXY_TARGET: http://backend:8000
+    ports:
+      - "5173:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  backend-data:
+  backend-artifacts:

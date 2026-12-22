@@ -190,7 +190,10 @@ type RulPredictionResult = {
   advisory: boolean
 }
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL?.replace(/\/+$/, '') ?? ''
+const API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL?.replace(/\/+$/, '')
+  || 'https://ironpulse-production-a506cf20.up.railway.app'
+)
 
 function apiUrl(path: string): string {
   return `${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`

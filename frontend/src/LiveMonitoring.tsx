@@ -6,7 +6,10 @@ import {
   type TimePoint,
 } from './liveMonitoringUtils'
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL?.replace(/\/+$/, '') ?? ''
+const API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL?.replace(/\/+$/, '')
+  || 'https://ironpulse-production-a506cf20.up.railway.app'
+)
 const MACHINE_IDS = ['MACHINE_001', 'MACHINE_002', 'MACHINE_003']
 const SCENARIOS = [
   'normal',

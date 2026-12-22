@@ -1,0 +1,198 @@
+import asyncio
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.prediction_scheduler import (
+    LivePredictionEventHub,
+    PredictionScheduler,
+    router as scheduler_router,
+)
+from app.sensor_processing import SensorProcessor
+from app.simulator import MachineSimulator, TelemetryMessage
+
+
+class FakePredictionEngine:
+    def __init__(self, *, failing_machines=()) -> None:
+        self.calls = []
+        self.failing_machines = set(failing_machines)
+
+    async def predict(self, reading: TelemetryMessage) -> dict:
+        self.calls.append((reading.machine_id, reading.sequence_number))
+        if reading.machine_id in self.failing_machines:
+            raise RuntimeError("model inference failed")
+        return {
+            "machine_id": reading.machine_id,
+            "prediction_status": "completed",
+            "failure_prediction": {
+                "status": "completed",
+                "probability": 0.3,
+                "predicted_class": 0,
+                "risk_category": "low",
+                "experiment_id": 1,
+            },
+        }
+
+
+def _processor(machine_ids=("MACHINE_001", "MACHINE_002", "MACHINE_003")):
+    processor = SensorProcessor(machine_ids)
+    for index, machine_id in enumerate(machine_ids):
+        reading = MachineSimulator(
+            machine_id,
+            ("L", "M", "H")[index % 3],
+            seed=71 + index,
+        ).next_reading()
+        processor.process(TelemetryMessage.model_validate(reading))
+    return processor
+
+
+def test_scheduler_processes_machines_independently_and_publishes() -> None:
+    async def exercise() -> None:
+        processor = _processor()
+        engine = FakePredictionEngine(failing_machines={"MACHINE_002"})
+        hub = LivePredictionEventHub()
+        saved = []
+        scheduler = PredictionScheduler(
+            processor,
+            engine,
+            publish=hub.publish,
+            persist=lambda result: saved.append(result["machine_id"]),
+        )
+
+        status = await scheduler.run_once()
+
+        assert {machine for machine, _ in engine.calls} == set(processor.machine_ids)
+        assert status["MACHINE_001"]["status"] == "completed"
+        assert status["MACHINE_002"]["status"] == "error"
+        assert status["MACHINE_003"]["status"] == "completed"
+        assert saved == ["MACHINE_001", "MACHINE_003"]
+        assert {event["data"]["machine_id"] for event in hub.latest()} == {
+            "MACHINE_001",
+            "MACHINE_003",
+        }
+
+    asyncio.run(exercise())
+
+
+def test_scheduler_does_not_repeat_a_prediction_for_the_same_reading() -> None:
+    async def exercise() -> None:
+        processor = _processor(("MACHINE_001",))
+        engine = FakePredictionEngine()
+        scheduler = PredictionScheduler(processor, engine)
+
+        await scheduler.run_once()
+        status = await scheduler.run_once()
+
+        assert engine.calls == [("MACHINE_001", 1)]
+        assert status["MACHINE_001"]["status"] == "completed"
+        assert status["MACHINE_001"]["scheduler_state"] == "waiting_for_new_reading"
+
+    asyncio.run(exercise())
+
+
+def test_scheduler_retries_persistence_without_recomputing_prediction() -> None:
+    async def exercise() -> None:
+        processor = _processor(("MACHINE_001",))
+        engine = FakePredictionEngine()
+        persist_calls = []
+        publish_calls = []
+
+        def persist(result: dict) -> int:
+            persist_calls.append(result["machine_id"])
+            if len(persist_calls) == 1:
+                raise OSError("database unavailable")
+            return 12
+
+        async def publish(result: dict) -> None:
+            publish_calls.append(result["machine_id"])
+
+        scheduler = PredictionScheduler(
+            processor,
+            engine,
+            persist=persist,
+            publish=publish,
+        )
+
+        first = await scheduler.run_once()
+        second = await scheduler.run_once()
+
+        assert first["MACHINE_001"]["status"] == "persistence_error"
+        assert second["MACHINE_001"]["status"] == "completed"
+        assert engine.calls == [("MACHINE_001", 1)]
+        assert persist_calls == ["MACHINE_001", "MACHINE_001"]
+        assert publish_calls == ["MACHINE_001"]
+
+    asyncio.run(exercise())
+
+
+def test_scheduler_skips_overlapping_machine_jobs() -> None:
+    async def exercise() -> None:
+        processor = _processor(("MACHINE_001",))
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class SlowPredictionEngine(FakePredictionEngine):
+            async def predict(self, reading: TelemetryMessage) -> dict:
+                self.calls.append((reading.machine_id, reading.sequence_number))
+                entered.set()
+                await release.wait()
+                return {
+                    "machine_id": reading.machine_id,
+                    "prediction_status": "unsupported",
+                }
+
+        engine = SlowPredictionEngine()
+        scheduler = PredictionScheduler(processor, engine)
+        first_cycle = asyncio.create_task(scheduler.run_once())
+        await entered.wait()
+        second_status = await scheduler.run_once()
+        release.set()
+        await first_cycle
+
+        assert engine.calls == [("MACHINE_001", 1)]
+        assert second_status["MACHINE_001"]["status"] == "skipped"
+
+    asyncio.run(exercise())
+
+
+def test_scheduler_interval_must_be_in_supported_range() -> None:
+    with pytest.raises(ValueError, match="interval_seconds"):
+        PredictionScheduler(_processor(), FakePredictionEngine(), interval_seconds=0)
+
+
+def test_event_hub_drops_old_live_events_for_slow_subscribers() -> None:
+    async def exercise() -> None:
+        hub = LivePredictionEventHub(queue_size=1)
+        subscriber = hub.subscribe()
+        await hub.publish({"machine_id": "MACHINE_001", "sequence": 1})
+        await hub.publish({"machine_id": "MACHINE_001", "sequence": 2})
+
+        event = await subscriber.get()
+
+        assert event["data"]["sequence"] == 2
+        hub.unsubscribe(subscriber)
+
+    asyncio.run(exercise())
+
+
+def test_prediction_interval_api_validates_and_updates_scheduler() -> None:
+    api = FastAPI()
+    scheduler = PredictionScheduler(_processor(), FakePredictionEngine())
+    api.state.prediction_scheduler = scheduler
+    api.state.streaming_event_hub = LivePredictionEventHub()
+    api.include_router(scheduler_router)
+
+    with TestClient(api) as client:
+        updated = client.put(
+            "/api/streaming/prediction-interval",
+            json={"interval_seconds": 2.5},
+        )
+        invalid = client.put(
+            "/api/streaming/prediction-interval",
+            json={"interval_seconds": 0.01},
+        )
+
+    assert updated.status_code == 200
+    assert updated.json()["interval_seconds"] == 2.5
+    assert invalid.status_code == 422

@@ -7,8 +7,34 @@ from fastapi import FastAPI, File, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from app.core.config import CORS_ORIGINS, REPORTS_DIR, TRAINING_DATA_DIR
+from app.core.config import (
+    CORS_ORIGINS,
+    MQTT_CLIENT_ID,
+    MQTT_ENABLED,
+    MQTT_HOST,
+    MQTT_MACHINE_IDS,
+    MQTT_PASSWORD,
+    MQTT_PORT,
+    MQTT_QUEUE_SIZE,
+    MQTT_SHUTDOWN_DRAIN_SECONDS,
+    MQTT_TLS_CA_CERT,
+    MQTT_TLS_CLIENT_CERT,
+    MQTT_TLS_CLIENT_KEY,
+    MQTT_TLS_ENABLED,
+    MQTT_TLS_INSECURE,
+    MQTT_TOPIC_PREFIX,
+    MQTT_USERNAME,
+    PREDICTION_INTERVAL_SECONDS,
+    SENSOR_SUMMARY_FLUSH_SECONDS,
+    REPORTS_DIR,
+    SENSOR_BUFFER_SECONDS,
+    SENSOR_MAX_READINGS_PER_MACHINE,
+    SENSOR_REQUIRED_WINDOW_SECONDS,
+    SENSOR_STALE_AFTER_SECONDS,
+    TRAINING_DATA_DIR,
+)
 from app.database import init_db
+from app.alert_service import AlertService, router as alert_router, run_alert_monitor
 from app.drift import configure_rul_drift_monitors, get_drift_status, run_drift_monitor, scan_drift_feeds
 from app.analysis import analyze_dataset
 from app.anomaly import detect_anomalies
@@ -21,6 +47,35 @@ from app.schemas import (
     RULPredictionRequest,
     RULTrainRequest,
     TrainRequest,
+)
+from app.simulator import (
+    create_simulator_from_environment,
+    router as simulator_router,
+)
+from app.telemetry_ingestion import (
+    RawTelemetryIngestionService,
+    TelemetryIngestionService,
+    router as ingestion_router,
+)
+from app.mqtt_service import MqttBridge, router as mqtt_router
+from app.sensor_processing import SensorProcessor, router as sensor_router
+from app.prediction_engine import (
+    StreamingPredictionEngine,
+    router as prediction_router,
+)
+from app.prediction_scheduler import (
+    LivePredictionEventHub,
+    PredictionScheduler,
+    router as prediction_scheduler_router,
+)
+from app.streaming_storage import (
+    finish_streaming_session,
+    persist_completed_prediction,
+    register_machines,
+    router as streaming_storage_router,
+    register_mqtt_machines,
+    run_sensor_storage_worker,
+    start_streaming_session,
 )
 from app.services import (
     build_experiment_report,
@@ -50,23 +105,137 @@ logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     init_db()
     ensure_default_dataset()
     ensure_training_datasets()
     refresh_legacy_upload_metadata()
+    simulator = create_simulator_from_environment()
+    await asyncio.to_thread(register_machines, simulator.status()["machines"])
+    await asyncio.to_thread(register_mqtt_machines, MQTT_MACHINE_IDS)
+    registered_machine_ids = tuple(dict.fromkeys((*simulator.machine_ids, *MQTT_MACHINE_IDS)))
+    streaming_session_id = await asyncio.to_thread(
+        start_streaming_session,
+        data_source="simulated",
+        configuration={
+            "prediction_interval_seconds": PREDICTION_INTERVAL_SECONDS,
+            "sensor_interval_seconds": simulator.interval_seconds,
+            "machine_ids": list(registered_machine_ids),
+        },
+    )
+    sensor_processor = SensorProcessor(
+        machine_ids=registered_machine_ids,
+        retention_seconds=SENSOR_BUFFER_SECONDS,
+        required_history_seconds=SENSOR_REQUIRED_WINDOW_SECONDS,
+        stale_after_seconds=SENSOR_STALE_AFTER_SECONDS,
+        max_readings_per_machine=SENSOR_MAX_READINGS_PER_MACHINE,
+    )
+    prediction_engine = StreamingPredictionEngine()
+    await prediction_engine.refresh()
+    streaming_event_hub = LivePredictionEventHub()
+    alert_service = AlertService(
+        sensor_processor,
+        publish=streaming_event_hub.publish_alert,
+    )
+    ingestion = TelemetryIngestionService(
+        lambda machine_id: machine_id in registered_machine_ids,
+        processor=sensor_processor.process,
+        telemetry_publisher=streaming_event_hub.publish_telemetry,
+        telemetry_observer=alert_service.process_telemetry,
+    )
+    raw_ingestion = RawTelemetryIngestionService(
+        lambda machine_id: machine_id in registered_machine_ids,
+    )
+    prediction_scheduler = PredictionScheduler(
+        sensor_processor,
+        prediction_engine,
+        interval_seconds=PREDICTION_INTERVAL_SECONDS,
+        publish=streaming_event_hub.publish,
+        on_prediction=alert_service.process_prediction,
+        on_prediction_error=alert_service.process_prediction_error,
+        persist=lambda result: persist_completed_prediction(
+            result,
+            session_id=streaming_session_id,
+        ),
+    )
+    mqtt_bridge = None
+    if MQTT_ENABLED:
+        mqtt_bridge = MqttBridge(
+            ingestion,
+            host=MQTT_HOST,
+            port=MQTT_PORT,
+            queue_size=MQTT_QUEUE_SIZE,
+            client_id=MQTT_CLIENT_ID,
+            shutdown_drain_seconds=MQTT_SHUTDOWN_DRAIN_SECONDS,
+            topic_prefix=MQTT_TOPIC_PREFIX,
+            username=MQTT_USERNAME,
+            password=MQTT_PASSWORD,
+            tls_enabled=MQTT_TLS_ENABLED,
+            tls_ca_cert=MQTT_TLS_CA_CERT,
+            tls_client_cert=MQTT_TLS_CLIENT_CERT,
+            tls_client_key=MQTT_TLS_CLIENT_KEY,
+            tls_insecure=MQTT_TLS_INSECURE,
+            registered_machine_ids=registered_machine_ids,
+            raw_ingestion=raw_ingestion,
+        )
+        await mqtt_bridge.start()
+        simulator.set_publisher(mqtt_bridge.publish_simulated)
+    application.state.simulator = simulator
+    application.state.sensor_processor = sensor_processor
+    application.state.telemetry_ingestion = ingestion
+    application.state.raw_telemetry_ingestion = raw_ingestion
+    application.state.prediction_engine = prediction_engine
+    application.state.prediction_scheduler = prediction_scheduler
+    application.state.streaming_event_hub = streaming_event_hub
+    application.state.alert_service = alert_service
+    application.state.streaming_session_id = streaming_session_id
+    application.state.mqtt_bridge = mqtt_bridge
     drift_task = asyncio.create_task(run_drift_monitor())
+    alert_stop_event = asyncio.Event()
+    alert_task = asyncio.create_task(
+        run_alert_monitor(alert_service, alert_stop_event),
+        name="machine-alert-monitor",
+    )
+    storage_stop_event = asyncio.Event()
+    storage_task = asyncio.create_task(
+        run_sensor_storage_worker(
+            sensor_processor,
+            streaming_session_id,
+            storage_stop_event,
+            interval_seconds=SENSOR_SUMMARY_FLUSH_SECONDS,
+        ),
+        name="streaming-storage-worker",
+    )
+    await prediction_scheduler.start()
     try:
         yield
     finally:
+        alert_stop_event.set()
+        await alert_task
+        await simulator.shutdown()
+        if mqtt_bridge is not None:
+            await mqtt_bridge.stop()
+        await prediction_scheduler.stop()
+        sensor_processor.flush_minute_summaries()
+        storage_stop_event.set()
+        await storage_task
         drift_task.cancel()
         try:
             await drift_task
         except asyncio.CancelledError:
             logger.info("Stopped scheduled drift monitoring.")
+        await asyncio.to_thread(finish_streaming_session, streaming_session_id)
 
 
 app = FastAPI(title="IronPulse", version="0.1.0", lifespan=lifespan)
+app.include_router(simulator_router)
+app.include_router(ingestion_router)
+app.include_router(mqtt_router)
+app.include_router(sensor_router)
+app.include_router(prediction_router)
+app.include_router(prediction_scheduler_router)
+app.include_router(streaming_storage_router)
+app.include_router(alert_router)
 app.mount("/reports", StaticFiles(directory=str(REPORTS_DIR)), name="reports")
 app.mount("/training-csvs", StaticFiles(directory=str(TRAINING_DATA_DIR)), name="training-csvs")
 app.add_middleware(

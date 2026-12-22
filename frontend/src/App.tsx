@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type DragEvent, type KeyboardEvent } from 'react'
 import './App.css'
+import LiveMonitoring from './LiveMonitoring'
 
 const AI4I_MEASUREMENT_UNITS: Record<string, string> = {
   'Air temperature': 'K',
@@ -1506,6 +1507,7 @@ function App() {
         <nav className="nav" aria-label="Main navigation">
           {[
             ['Overview', 'overview'],
+            ['Live Monitoring', 'live-monitoring'],
             ['Dataset Explorer', 'dataset-explorer'],
             ['Preprocessing', 'preprocessing'],
             ['Model Lab', 'model-lab'],
@@ -1697,6 +1699,10 @@ function App() {
             </div>
           </div>
         </header>
+
+        <div id="live-monitoring" className="live-monitoring-anchor">
+          <LiveMonitoring />
+        </div>
 
         <section className="stats-grid" id="overview">
           <article className="stat-card accent">

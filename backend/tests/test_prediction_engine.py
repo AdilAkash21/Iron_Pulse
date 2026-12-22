@@ -1,0 +1,165 @@
+import asyncio
+
+import pandas as pd
+import joblib
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sklearn.compose import ColumnTransformer
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
+
+from app.prediction_engine import (
+    ModelCandidate,
+    StreamingPredictionEngine,
+    router as prediction_router,
+)
+from app.simulator import AI4I_FEATURE_NAMES, MachineSimulator, TelemetryMessage
+
+
+def _candidate(path, feature_columns=AI4I_FEATURE_NAMES) -> ModelCandidate:
+    return ModelCandidate(
+        experiment_id=7,
+        dataset_id=3,
+        algorithm="logistic_regression",
+        model_version="test-model-v1",
+        feature_columns=tuple(feature_columns),
+        model_path=path,
+        decision_threshold=0.5,
+    )
+
+
+def _fit_test_model(path) -> None:
+    columns = list(AI4I_FEATURE_NAMES)
+    rows = []
+    labels = []
+    for index in range(20):
+        rows.append(
+            {
+                "Type": ("L", "M", "H")[index % 3],
+                "Air temperature": 295.0 + index * 0.1,
+                "Process temperature": 305.0 + index * 0.1,
+                "Rotational speed": 1500.0 + index * 20,
+                "Torque": 25.0 + index * 0.5,
+                "Tool wear": float(index * 10),
+            }
+        )
+        labels.append(index % 2)
+
+    frame = pd.DataFrame(rows, columns=columns)
+    categorical = ["Type"]
+    numeric = [column for column in columns if column not in categorical]
+    model = Pipeline(
+        [
+            (
+                "preprocessor",
+                ColumnTransformer(
+                    [
+                        ("categorical", OneHotEncoder(handle_unknown="ignore"), categorical),
+                        ("numeric", "passthrough", numeric),
+                    ]
+                ),
+            ),
+            ("model", LogisticRegression(max_iter=1000)),
+        ]
+    )
+    model.fit(frame, labels)
+    joblib.dump(model, path)
+
+
+def test_missing_compatible_model_is_reported_without_fabricated_values() -> None:
+    async def exercise() -> None:
+        engine = StreamingPredictionEngine(
+            candidate_loader=lambda: (
+                None,
+                "No completed model uses the exact AI4I 2020 feature schema.",
+            )
+        )
+        await engine.refresh()
+        reading = TelemetryMessage.model_validate(
+            MachineSimulator("MACHINE_001", "L", seed=41).next_reading()
+        )
+
+        result = await engine.predict(reading)
+        assert result["prediction_status"] == "unsupported"
+        assert result["failure_prediction"]["probability"] is None
+        assert result["failure_prediction"]["status"] == "unsupported"
+        assert result["anomaly_detection"]["score"] is None
+        assert result["forecasting"]["forecast"] is None
+        assert result["rul"]["estimate"] is None
+        assert engine.status()["failure_prediction"]["available"] is False
+
+    asyncio.run(exercise())
+
+
+def test_compatible_existing_model_uses_ai4i_features_and_emits_advisory_probability(tmp_path) -> None:
+    async def exercise() -> None:
+        model_path = tmp_path / "ai4i-test-model.joblib"
+        _fit_test_model(model_path)
+        engine = StreamingPredictionEngine(
+            candidate_loader=lambda: (_candidate(model_path), "")
+        )
+        await engine.refresh()
+        reading = TelemetryMessage.model_validate(
+            MachineSimulator("MACHINE_002", "M", seed=43).next_reading()
+        )
+
+        result = await engine.predict(reading)
+        failure = result["failure_prediction"]
+        assert result["prediction_status"] == "completed"
+        assert failure["status"] == "completed"
+        assert 0.0 <= failure["probability"] <= 1.0
+        assert failure["model_version"] == "test-model-v1"
+        assert failure["advisory"] is True
+        assert result["anomaly_detection"]["status"] == "unsupported"
+        assert result["forecasting"]["status"] == "unsupported"
+        assert result["rul"]["status"] == "unsupported"
+
+    asyncio.run(exercise())
+
+
+def test_incompatible_feature_order_is_rejected_without_loading_model(tmp_path) -> None:
+    async def exercise() -> None:
+        model_path = tmp_path / "not-loaded.joblib"
+        engine = StreamingPredictionEngine(
+            candidate_loader=lambda: (
+                _candidate(model_path, tuple(reversed(AI4I_FEATURE_NAMES))),
+                "",
+            )
+        )
+        await engine.refresh()
+        reading = TelemetryMessage.model_validate(
+            MachineSimulator("MACHINE_003", "H", seed=47).next_reading()
+        )
+
+        result = await engine.predict(reading)
+        assert result["prediction_status"] == "unsupported"
+        assert "feature order" in result["failure_prediction"]["reason"].lower()
+        assert result["failure_prediction"]["probability"] is None
+
+    asyncio.run(exercise())
+
+
+def test_prediction_capability_endpoint_reports_unsupported_models() -> None:
+    api = FastAPI()
+    api.include_router(prediction_router)
+    api.state.prediction_engine = StreamingPredictionEngine(
+        candidate_loader=lambda: (None, "No compatible model is available.")
+    )
+    asyncio.run(api.state.prediction_engine.refresh())
+    reading = TelemetryMessage.model_validate(
+        MachineSimulator("MACHINE_001", "L", seed=53).next_reading()
+    )
+    asyncio.run(api.state.prediction_engine.predict(reading))
+
+    with TestClient(api) as client:
+        response = client.get("/api/streaming/prediction-capabilities")
+        latest = client.get("/api/streaming/predictions/latest")
+
+    body = response.json()
+    assert response.status_code == 200
+    assert body["failure_prediction"]["available"] is False
+    assert body["failure_prediction"]["status"] == "unsupported"
+    assert body["anomaly_detection"]["available"] is False
+    assert latest.status_code == 200
+    assert latest.json()[0]["prediction_status"] == "unsupported"

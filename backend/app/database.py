@@ -42,6 +42,11 @@ def _migrate_existing_schema() -> None:
         "predictions": {
             "risk_category": "VARCHAR",
         },
+        "machines": {
+            "name": "VARCHAR",
+            "equipment_type": "VARCHAR",
+            "location": "VARCHAR",
+        },
     }
     with engine.begin() as connection:
         for table, columns in migrations.items():

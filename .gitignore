@@ -1,4 +1,4 @@
-# Python
+﻿# Python
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -27,6 +27,14 @@ artifacts/reports/*.pdf
 /backend/*Uploaded files/
 /backend/artifacts/
 /Reports/
+
+# MQTT live deployment secrets
+mqtt/password/passwd
+mqtt/certs/*.crt
+mqtt/certs/*.key
+mqtt/certs/*.pem
+mqtt/certs/*.pfx
+mqtt/certs/*.p12
 
 # OS
 .DS_Store

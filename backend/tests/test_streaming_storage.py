@@ -1,0 +1,282 @@
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.database import Base
+from app.models import (
+    DatasetRecord,
+    ExperimentRecord,
+    MachineRecord,
+    StreamingSessionRecord,
+    StreamingPredictionRecord,
+)
+from app.sensor_processing import SensorProcessor
+from app.simulator import MachineSimulator, TelemetryMessage
+from app import streaming_storage
+
+
+def _isolated_storage(tmp_path: Path, monkeypatch):
+    database_path = tmp_path / "ironpulse.sqlite3"
+    database_engine = create_engine(
+        f"sqlite:///{database_path}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(database_engine)
+    monkeypatch.setattr(streaming_storage, "DATABASE_PATH", database_path)
+    monkeypatch.setattr(streaming_storage, "DATABASE_BACKUP_DIR", tmp_path / "backups")
+    monkeypatch.setattr(streaming_storage, "SessionLocal", sessionmaker(bind=database_engine))
+    monkeypatch.setattr(streaming_storage, "engine", database_engine)
+    return database_path, database_engine
+
+
+def test_completed_prediction_is_saved_and_exported(tmp_path, monkeypatch) -> None:
+    database_path, database_engine = _isolated_storage(tmp_path, monkeypatch)
+    session_factory = streaming_storage.SessionLocal
+    db = session_factory()
+    try:
+        dataset = DatasetRecord(
+            name="AI4I",
+            file_path=str(tmp_path / "dataset.csv"),
+            source="official",
+            target_column="Machine failure",
+        )
+        db.add(dataset)
+        db.flush()
+        experiment = ExperimentRecord(
+            dataset_id=dataset.id,
+            algorithm="logistic_regression",
+            feature_columns_json='["Type"]',
+            model_version="test-v1",
+        )
+        db.add(experiment)
+        db.add(
+            MachineRecord(
+                machine_id="MACHINE_001",
+                data_source="simulated",
+                operating_status="running",
+            )
+        )
+        session_id = "session-test"
+        db.add(
+            StreamingSessionRecord(
+                id=session_id,
+                data_source="simulated",
+                status="running",
+            )
+        )
+        db.commit()
+        experiment_id = experiment.id
+    finally:
+        db.close()
+
+    result = {
+        "machine_id": "MACHINE_001",
+        "sequence_number": 3,
+        "prediction_timestamp": "2026-12-22T18:00:00+00:00",
+        "data_source": "simulated",
+        "input_features": {"Type": "L"},
+        "prediction_status": "completed",
+        "failure_prediction": {
+            "status": "completed",
+            "experiment_id": experiment_id,
+            "probability": 0.25,
+            "predicted_class": 0,
+            "risk_category": "low",
+            "model_version": "test-v1",
+            "dataset_id": 1,
+        },
+    }
+
+    prediction_id = streaming_storage.persist_completed_prediction(
+        result,
+        session_id=session_id,
+    )
+    csv_content = streaming_storage.prediction_history_csv()
+    db = session_factory()
+    try:
+        saved = db.query(StreamingPredictionRecord).filter_by(id=prediction_id).one()
+        input_details = json.loads(saved.result_json)
+    finally:
+        db.close()
+        database_engine.dispose()
+
+    assert prediction_id is not None
+    assert input_details["machine_id"] == "MACHINE_001"
+    assert "MACHINE_001" in csv_content
+    assert "test-v1" in csv_content
+    assert database_path.is_file()
+    assert streaming_storage.persist_completed_prediction(
+        {"prediction_status": "unsupported"},
+        session_id=session_id,
+    ) is None
+
+
+def test_backup_and_restore_preserve_database_snapshot(tmp_path, monkeypatch) -> None:
+    database_path, database_engine = _isolated_storage(tmp_path, monkeypatch)
+    connection = sqlite3.connect(database_path)
+    try:
+        connection.execute("CREATE TABLE sample (value TEXT NOT NULL)")
+        connection.execute("INSERT INTO sample (value) VALUES ('before')")
+        connection.commit()
+    finally:
+        connection.close()
+
+    backup_path = streaming_storage.create_database_backup()
+    connection = sqlite3.connect(database_path)
+    try:
+        connection.execute("UPDATE sample SET value = 'after'")
+        connection.commit()
+    finally:
+        connection.close()
+
+    restored_path = streaming_storage.restore_database_backup(backup_path)
+
+    connection = sqlite3.connect(restored_path)
+    try:
+        restored_value = connection.execute("SELECT value FROM sample").fetchone()[0]
+        integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
+    finally:
+        connection.close()
+
+    assert restored_value == "before"
+    assert integrity == "ok"
+    assert len(list((tmp_path / "backups").glob("*.sqlite3"))) == 2
+    database_engine.dispose()
+
+
+def test_storage_status_reports_buffer_and_database_bytes(tmp_path, monkeypatch) -> None:
+    database_path, database_engine = _isolated_storage(tmp_path, monkeypatch)
+    processor = SensorProcessor(("MACHINE_001",))
+    reading = MachineSimulator("MACHINE_001", "L", seed=73).next_reading()
+    processor.process(TelemetryMessage.model_validate(reading))
+
+    status = streaming_storage.get_storage_status(processor)
+
+    assert status["database_size_bytes"] > 0
+    assert status["raw_buffer_size_bytes"] > 0
+    assert status["raw_buffer_readings"] == 1
+    assert status["prediction_history_records"] == 0
+    database_engine.dispose()
+
+
+def test_machine_registry_returns_asset_metadata(tmp_path, monkeypatch) -> None:
+    database_path, database_engine = _isolated_storage(tmp_path, monkeypatch)
+    db = streaming_storage.SessionLocal()
+    try:
+        db.add(
+            MachineRecord(
+                machine_id="MACHINE_001",
+                name="Pump 1",
+                equipment_type="Pump",
+                location="Zone 1",
+                machine_type="L",
+                data_source="simulated",
+                operating_status="running",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    api = FastAPI()
+    api.include_router(streaming_storage.router)
+    with TestClient(api) as client:
+        response = client.get("/api/machines")
+
+    assert response.status_code == 200
+    assert response.json() == [{
+        "machine_id": "MACHINE_001",
+        "name": "Pump 1",
+        "equipment_type": "Pump",
+        "location": "Zone 1",
+        "machine_type": "L",
+        "data_source": "simulated",
+        "operating_status": "running",
+    }]
+    database_engine.dispose()
+
+
+def test_minute_summary_persistence_merges_restart_fragments_idempotently(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    _, database_engine = _isolated_storage(tmp_path, monkeypatch)
+    db = streaming_storage.SessionLocal()
+    try:
+        db.add(
+            MachineRecord(
+                machine_id="MACHINE_001",
+                data_source="simulated",
+                operating_status="stopped",
+            )
+        )
+        db.add_all(
+            [
+                StreamingSessionRecord(id="session-first", data_source="simulated"),
+                StreamingSessionRecord(id="session-second", data_source="simulated"),
+            ]
+        )
+        db.commit()
+    finally:
+        db.close()
+    first = {
+        "machine_id": "MACHINE_001",
+        "interval_start": "2026-12-22T18:00:00+00:00",
+        "interval_end": "2026-12-22T18:00:30+00:00",
+        "valid_measurements": 2,
+        "sensors": {
+            "temperature_c": {
+                "minimum": 10.0,
+                "maximum": 20.0,
+                "average": 15.0,
+                "standard_deviation": 5.0,
+                "trend_per_second": 10 / 30,
+                "first_value": 10.0,
+                "last_value": 20.0,
+            }
+        },
+    }
+    second = {
+        "machine_id": "MACHINE_001",
+        "interval_start": "2026-12-22T18:00:00+00:00",
+        "interval_end": "2026-12-22T18:00:45+00:00",
+        "valid_measurements": 1,
+        "sensors": {
+            "temperature_c": {
+                "minimum": 30.0,
+                "maximum": 30.0,
+                "average": 30.0,
+                "standard_deviation": 0.0,
+                "trend_per_second": None,
+                "first_value": 30.0,
+                "last_value": 30.0,
+            }
+        },
+    }
+
+    record_id = streaming_storage.persist_minute_summary(
+        first,
+        session_id="session-first",
+    )
+    streaming_storage.persist_minute_summary(second, session_id="session-second")
+    streaming_storage.persist_minute_summary(second, session_id="session-second")
+    history = streaming_storage.get_sensor_summary_history(machine_id="MACHINE_001")
+    db = streaming_storage.SessionLocal()
+    try:
+        record = db.query(streaming_storage.SensorSummaryRecord).filter_by(id=record_id).one()
+    finally:
+        db.close()
+        database_engine.dispose()
+
+    assert len(history) == 1
+    assert history[0]["valid_measurements"] == 3
+    assert history[0]["sensors"]["temperature_c"]["average"] == pytest.approx(
+        20.0
+    )
+    assert record.valid_measurements == 3

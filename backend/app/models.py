@@ -1,7 +1,18 @@
 import json
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import relationship
 
 from app.database import Base
@@ -98,3 +109,154 @@ class DriftBatchRecord(Base):
     result_json = Column(Text, default="{}")
     error = Column(Text, nullable=True)
     processed_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class MachineRecord(Base):
+    __tablename__ = "machines"
+
+    machine_id = Column(String, primary_key=True)
+    name = Column(String, nullable=True)
+    equipment_type = Column(String, nullable=True)
+    location = Column(String, nullable=True)
+    machine_type = Column(String, nullable=True)
+    data_source = Column(String, nullable=False, default="simulated")
+    operating_status = Column(String, nullable=False, default="stopped")
+    registered_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class StreamingSessionRecord(Base):
+    __tablename__ = "streaming_sessions"
+
+    id = Column(String, primary_key=True)
+    data_source = Column(String, nullable=False)
+    status = Column(String, nullable=False, default="running")
+    started_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    ended_at = Column(DateTime, nullable=True)
+    configuration_json = Column(Text, default="{}")
+
+
+class SensorSummaryRecord(Base):
+    __tablename__ = "sensor_summaries"
+    __table_args__ = (
+        UniqueConstraint(
+            "machine_id",
+            "interval_start",
+            name="uq_sensor_summary_machine_interval",
+        ),
+        Index("ix_sensor_summaries_machine_interval", "machine_id", "interval_start"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    machine_id = Column(String, ForeignKey("machines.machine_id"), nullable=False)
+    session_id = Column(String, ForeignKey("streaming_sessions.id"), nullable=True)
+    interval_start = Column(DateTime, nullable=False)
+    interval_end = Column(DateTime, nullable=False)
+    valid_measurements = Column(Integer, nullable=False)
+    summary_json = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class StreamingPredictionRecord(Base):
+    __tablename__ = "streaming_predictions"
+    __table_args__ = (
+        UniqueConstraint(
+            "session_id",
+            "machine_id",
+            "sequence_number",
+            name="uq_streaming_prediction_session_machine_sequence",
+        ),
+        Index(
+            "ix_streaming_predictions_machine_timestamp",
+            "machine_id",
+            "prediction_timestamp",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    session_id = Column(String, ForeignKey("streaming_sessions.id"), nullable=False)
+    machine_id = Column(String, ForeignKey("machines.machine_id"), nullable=False)
+    sequence_number = Column(Integer, nullable=False)
+    prediction_timestamp = Column(DateTime, nullable=False)
+    experiment_id = Column(Integer, ForeignKey("experiments.id"), nullable=True)
+    dataset_id = Column(Integer, ForeignKey("datasets.id"), nullable=True)
+    data_source = Column(String, nullable=False)
+    prediction_status = Column(String, nullable=False)
+    failure_probability = Column(Float, nullable=True)
+    risk_category = Column(String, nullable=True)
+    anomaly_score = Column(Float, nullable=True)
+    forecast_json = Column(Text, nullable=True)
+    rul_estimate = Column(Float, nullable=True)
+    rul_status = Column(String, nullable=True)
+    model_version = Column(String, nullable=True)
+    result_json = Column(Text, nullable=False)
+
+
+class RawSensorReadingRecord(Base):
+    __tablename__ = "raw_sensor_readings"
+    __table_args__ = (
+        UniqueConstraint(
+            "machine_id",
+            "sequence_number",
+            "data_source",
+            name="uq_raw_sensor_machine_sequence_source",
+        ),
+        Index(
+            "ix_raw_sensor_readings_machine_timestamp",
+            "machine_id",
+            "reading_timestamp",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    machine_id = Column(String, ForeignKey("machines.machine_id"), nullable=False)
+    sequence_number = Column(Integer, nullable=False)
+    reading_timestamp = Column(DateTime, nullable=False)
+    captured_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    data_source = Column(String, nullable=False)
+    payload_json = Column(Text, nullable=False)
+    readings_json = Column(Text, nullable=False)
+
+
+class MachineAlertRecord(Base):
+    __tablename__ = "machine_alerts"
+    __table_args__ = (
+        Index("ix_machine_alerts_machine_created", "machine_id", "created_at"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    machine_id = Column(String, ForeignKey("machines.machine_id"), nullable=False)
+    active_event_key = Column(String, unique=True, nullable=True)
+    category = Column(String, nullable=False)
+    severity = Column(String, nullable=False)
+    reason = Column(Text, nullable=False)
+    details_json = Column(Text, nullable=False, default="{}")
+    status = Column(String, nullable=False, default="open")
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    acknowledged_at = Column(DateTime, nullable=True)
+    resolved_at = Column(DateTime, nullable=True)
+
+
+class DiagnosticReadingRecord(Base):
+    __tablename__ = "diagnostic_readings"
+    __table_args__ = (
+        UniqueConstraint(
+            "alert_id",
+            "reading_timestamp",
+            name="uq_diagnostic_alert_reading_timestamp",
+        ),
+        Index(
+            "ix_diagnostic_readings_machine_timestamp",
+            "machine_id",
+            "reading_timestamp",
+        ),
+        Index("ix_diagnostic_readings_expires", "expires_at"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    machine_id = Column(String, ForeignKey("machines.machine_id"), nullable=False)
+    alert_id = Column(Integer, ForeignKey("machine_alerts.id"), nullable=True)
+    reason = Column(Text, nullable=False)
+    reading_timestamp = Column(DateTime, nullable=False)
+    captured_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    expires_at = Column(DateTime, nullable=True)
+    reading_json = Column(Text, nullable=False)

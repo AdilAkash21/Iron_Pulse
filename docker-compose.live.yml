@@ -1,0 +1,22 @@
+services:
+  mosquitto:
+    ports:
+      - "${MQTT_EXTERNAL_BIND:-127.0.0.1}:8883:8883"
+    volumes:
+      - ./mqtt/mosquitto.live.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./mqtt/password/passwd:/mosquitto/config/passwd:ro
+      - ./mqtt/acl:/mosquitto/config/acl:ro
+      - ./mqtt/certs:/mosquitto/certs:ro
+  backend:
+    volumes:
+      - ./mqtt/certs:/mosquitto/certs:ro
+    environment:
+      ML_MQTT_ENABLED: "true"
+      ML_MQTT_HOST: mosquitto
+      ML_MQTT_PORT: 8883
+      ML_MQTT_TOPIC_PREFIX: "${ML_MQTT_TOPIC_PREFIX:-ironpulse/machines}"
+      ML_MQTT_MACHINE_IDS: "${ML_MQTT_MACHINE_IDS:-}"
+      ML_MQTT_USERNAME: "${ML_MQTT_USERNAME:-}"
+      ML_MQTT_PASSWORD: "${ML_MQTT_PASSWORD:-}"
+      ML_MQTT_TLS_ENABLED: "true"
+      ML_MQTT_TLS_CA_CERT: /mosquitto/certs/ca.crt

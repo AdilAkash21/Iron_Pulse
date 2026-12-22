@@ -7,7 +7,7 @@ from fastapi import FastAPI, File, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from app.core.config import REPORTS_DIR, TRAINING_DATA_DIR
+from app.core.config import CORS_ORIGINS, REPORTS_DIR, TRAINING_DATA_DIR
 from app.database import init_db
 from app.drift import configure_rul_drift_monitors, get_drift_status, run_drift_monitor, scan_drift_feeds
 from app.analysis import analyze_dataset
@@ -71,7 +71,7 @@ app.mount("/reports", StaticFiles(directory=str(REPORTS_DIR)), name="reports")
 app.mount("/training-csvs", StaticFiles(directory=str(TRAINING_DATA_DIR)), name="training-csvs")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

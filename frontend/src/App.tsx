@@ -189,6 +189,16 @@ type RulPredictionResult = {
   advisory: boolean
 }
 
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL?.replace(/\/+$/, '') ?? ''
+
+function apiUrl(path: string): string {
+  return `${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`
+}
+
+function apiFetch(input: string, init?: RequestInit): Promise<Response> {
+  return fetch(apiUrl(input), init)
+}
+
 function getMedian(values: number[]): number | null {
   const sorted = values.filter(Number.isFinite).sort((left, right) => left - right)
   if (sorted.length === 0) return null
@@ -543,7 +553,7 @@ function getDefaultRulConfiguration(dataset?: DatasetInfo): RulConfiguration {
 }
 
 async function fetchJson<T>(input: string): Promise<T> {
-  const response = await fetch(input)
+  const response = await apiFetch(input)
   if (!response.ok) {
     const body = await response.json().catch(() => null) as { detail?: string } | null
     throw new Error(body?.detail ?? `Request failed: ${response.status}`)
@@ -633,7 +643,7 @@ function App() {
   }, [datasetQuery])
 
   const loadComparison = useCallback(async () => {
-    const response = await fetch(`/api/compare${datasetQuery}`, { method: 'POST' })
+    const response = await apiFetch(`/api/compare${datasetQuery}`, { method: 'POST' })
     if (!response.ok) throw new Error(`Comparison failed: ${response.status}`)
     const data = (await response.json()) as ComparisonResult
     setComparison(data)
@@ -658,7 +668,7 @@ function App() {
     setReportError(null)
     setReport(null)
     try {
-      const response = await fetch(`/api/report${datasetQuery}`, { method: 'POST' })
+      const response = await apiFetch(`/api/report${datasetQuery}`, { method: 'POST' })
       if (!response.ok) throw new Error(`Report generation failed: ${response.status}`)
       const data = (await response.json()) as ReportSummary
       setReport(data)
@@ -683,7 +693,7 @@ function App() {
     setIsGeneratingModelReport(true)
     setModelReportError(null)
     try {
-      const response = await fetch(`/api/experiments/${latestExperiment.id}/report`, { method: 'POST' })
+      const response = await apiFetch(`/api/experiments/${latestExperiment.id}/report`, { method: 'POST' })
       const result = await response.json() as ModelReportSummary & { detail?: string }
       if (!response.ok) throw new Error(result.detail ?? `Model report generation failed: ${response.status}`)
       setModelReport(result)
@@ -848,7 +858,7 @@ function App() {
         const formData = new FormData()
         formData.append('file', file)
         try {
-          const response = await fetch('/api/datasets/upload', {
+          const response = await apiFetch('/api/datasets/upload', {
             method: 'POST',
             body: formData,
           })
@@ -996,7 +1006,7 @@ function App() {
     setModelReport(null)
     setModelReportError(null)
     try {
-      const response = await fetch('/api/train', {
+      const response = await apiFetch('/api/train', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dataset_id: selectedDatasetId, algorithm: selectedAlgorithm }),
@@ -1051,7 +1061,7 @@ function App() {
             ? { failure_time_column: rulConfiguration.failureTimeColumn }
             : { derive_from_run_to_failure: true }),
       }
-      const response = await fetch('/api/rul/train', {
+      const response = await apiFetch('/api/rul/train', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(schema),
@@ -1103,7 +1113,7 @@ function App() {
           numericFeatures.has(column) ? Number(rulFeatureValues[column]) : rulFeatureValues[column],
         ]),
       )
-      const response = await fetch('/api/rul/predict', {
+      const response = await apiFetch('/api/rul/predict', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1128,7 +1138,7 @@ function App() {
     setRulDatasetPredictionError(null)
     setRulDatasetPrediction(null)
     try {
-      const response = await fetch('/api/rul/predict/dataset', {
+      const response = await apiFetch('/api/rul/predict/dataset', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1151,7 +1161,7 @@ function App() {
     setDriftActionError(null)
     setDriftActionMessage(null)
     try {
-      const response = await fetch('/api/drift/configure', { method: 'POST' })
+      const response = await apiFetch('/api/drift/configure', { method: 'POST' })
       const result = await response.json()
       if (!response.ok) throw new Error(result.detail || 'Drift monitoring setup failed.')
       const status = await fetchJson<DriftStatus>('/api/drift/status')
@@ -1178,7 +1188,7 @@ function App() {
     setDriftActionError(null)
     setDriftActionMessage(null)
     try {
-      const response = await fetch('/api/drift/check', { method: 'POST' })
+      const response = await apiFetch('/api/drift/check', { method: 'POST' })
       const result = await response.json()
       if (!response.ok) throw new Error(result.detail || 'Drift check failed.')
       const status = await fetchJson<DriftStatus>('/api/drift/status')
@@ -1203,7 +1213,7 @@ function App() {
 
   const handlePredict = async () => {
     try {
-      const response = await fetch('/api/predict', {
+      const response = await apiFetch('/api/predict', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1227,7 +1237,7 @@ function App() {
   const handleEvaluate = async (experimentId: number) => {
     if (selectedDatasetId === null) return
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `/api/evaluate?experiment_id=${experimentId}&dataset_id=${selectedDatasetId}`,
         { method: 'POST' },
       )
@@ -2720,7 +2730,7 @@ function App() {
                     <span>Task / status</span>
                     <strong>{modelReport.summary.task_type.replace(/_/g, ' ')} · {modelReport.summary.status.replace(/_/g, ' ')}</strong>
                   </div>
-                  <a href={modelReport.report_path} target="_blank" rel="noreferrer" className="report-link">
+                  <a href={apiUrl(modelReport.report_path)} target="_blank" rel="noreferrer" className="report-link">
                     Open model report · experiment #{modelReport.experiment_id}
                   </a>
                 </>
@@ -2754,7 +2764,7 @@ function App() {
                     <span>Observed failure prevalence</span>
                     <strong>{report.summary?.observed_failure_prevalence_percent.toFixed(2) ?? 'n/a'}%</strong>
                   </div>
-                  <a href={report.report_path} target="_blank" rel="noreferrer" className="report-link">
+                  <a href={apiUrl(report.report_path)} target="_blank" rel="noreferrer" className="report-link">
                     Open generated report
                   </a>
                 </>

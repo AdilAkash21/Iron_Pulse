@@ -47,6 +47,26 @@ The default benchmark is included. Optional training datasets, uploaded CSVs, dr
 
 The Docker Compose setup is separate from these local commands. Accepted uploads are written only after scanning succeeds. Existing names are preserved when available; collisions receive a numbered suffix. Rejected files are removed from the temporary staging area and are not registered or kept in the accepted upload directory.
 
+## Deploy to Vercel and Railway
+
+The React frontend can be deployed to Vercel. Deploy the FastAPI backend separately to Railway because it needs a persistent process and disk for its SQLite database, uploaded datasets, trained models, and reports.
+
+### Deploy the backend to Railway
+
+1. Create a Railway project from this GitHub repository. Keep the service root directory at the repository root.
+2. Set the service's Dockerfile path to `backend/Dockerfile.railway`.
+3. Add a Railway volume mounted at `/app/storage`. This is required to preserve the database, uploads, model artifacts, drift feeds, and reports across redeployments.
+4. Add the environment variable `ML_CORS_ORIGINS` with the Vercel site origin, for example `https://your-project.vercel.app`. Separate multiple allowed origins with commas.
+5. Generate a public domain for the backend. Verify it by opening `<backend-domain>/api/health`.
+
+### Deploy the frontend to Vercel
+
+1. Import the same GitHub repository into Vercel and set **Root Directory** to `frontend`.
+2. Add the environment variable `VITE_API_BASE_URL` with the Railway backend's public origin, for example `https://your-backend.up.railway.app` (no trailing slash).
+3. Deploy or redeploy the frontend. If the Vercel domain changes, update `ML_CORS_ORIGINS` in Railway and redeploy/restart the backend.
+
+The local Vite proxy remains available when `VITE_API_BASE_URL` is unset. The Railway image includes the default benchmark dataset; optional local datasets are not included.
+
 ## Dataset scanning and supported capabilities
 
 Upload one or more CSV files through the drop zone beside the active-dataset controls. The backend checks that the file can be read, headers are valid and unique, and the contents have a supported shape. There is no application-level upload-size limit; practical file size is constrained by available disk, memory, and processing time.

@@ -166,11 +166,25 @@ function websocketUrl(path: string) {
 
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(apiUrl(path), init)
-  if (!response.ok) {
-    const body = await response.json().catch(() => null) as { detail?: string } | null
-    throw new Error(body?.detail ?? `Request failed: ${response.status}`)
+  const contentType = response.headers.get('content-type') ?? ''
+  const text = await response.text()
+  if (!contentType.includes('application/json')) {
+    throw new Error(
+      response.status === 404
+        ? 'API configuration is missing. Set VITE_API_BASE_URL to the deployed backend origin.'
+        : `API returned ${response.status} ${response.statusText || ''} instead of JSON.`,
+    )
   }
-  return await response.json() as T
+  let body: T & { detail?: string }
+  try {
+    body = JSON.parse(text) as T & { detail?: string }
+  } catch {
+    throw new Error(`API returned invalid JSON (HTTP ${response.status}).`)
+  }
+  if (!response.ok || body.detail) {
+    throw new Error(body.detail ?? `Request failed: ${response.status}`)
+  }
+  return body as T
 }
 
 function isLiveEvent(value: unknown): value is LiveEvent {

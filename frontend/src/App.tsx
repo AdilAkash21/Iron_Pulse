@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type DragEvent, type KeyboardEvent } from 'react'
 import './App.css'
-import LiveMonitoring from './LiveMonitoring'
+import LiveMonitoringPage from './LiveMonitoringPage'
 
 const AI4I_MEASUREMENT_UNITS: Record<string, string> = {
   'Air temperature': 'K',
@@ -582,7 +582,7 @@ async function fetchJson<T>(input: string): Promise<T> {
   return body as T
 }
 
-function App() {
+function OperationsDashboard() {
   const [overview, setOverview] = useState<Overview | null>(null)
   const [datasets, setDatasets] = useState<DatasetInfo[]>([])
   const [showOnlyUploadedDatasets, setShowOnlyUploadedDatasets] = useState(
@@ -1536,18 +1536,26 @@ function App() {
             ['Explainability', 'explainability'],
             ['Reports', 'reports'],
           ].map(([label, sectionId]) => (
-            <button
-              key={sectionId}
-              className={activeSection === sectionId ? 'nav-item active' : 'nav-item'}
-              type="button"
-              aria-pressed={activeSection === sectionId}
-              onClick={() => {
-                setActiveSection(sectionId)
-                document.getElementById(sectionId)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-              }}
-            >
-              {label}
-            </button>
+            sectionId === 'live-monitoring'
+              ? (
+                <a key={sectionId} className="nav-item" href="/live-monitoring">
+                  {label}
+                </a>
+              )
+              : (
+                <button
+                  key={sectionId}
+                  className={activeSection === sectionId ? 'nav-item active' : 'nav-item'}
+                  type="button"
+                  aria-pressed={activeSection === sectionId}
+                  onClick={() => {
+                    setActiveSection(sectionId)
+                    document.getElementById(sectionId)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                  }}
+                >
+                  {label}
+                </button>
+              )
           ))}
         </nav>
 
@@ -1719,10 +1727,6 @@ function App() {
             </div>
           </div>
         </header>
-
-        <div id="live-monitoring" className="live-monitoring-anchor">
-          <LiveMonitoring />
-        </div>
 
         <section className="stats-grid" id="overview">
           <article className="stat-card accent">
@@ -2915,6 +2919,12 @@ function App() {
       </main>
     </div>
   )
+}
+
+function App() {
+  return window.location.pathname.replace(/\/+$/, '') === '/live-monitoring'
+    ? <LiveMonitoringPage />
+    : <OperationsDashboard />
 }
 
 export default App

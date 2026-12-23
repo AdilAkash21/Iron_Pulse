@@ -172,6 +172,7 @@
   background: transparent;
   color: #aebed0;
   text-align: left;
+  text-decoration: none;
   border-radius: 12px;
   padding: 11px 12px 11px 16px;
   transition: color 160ms ease, background 160ms ease, border-color 160ms ease;
@@ -279,6 +280,16 @@
   flex-direction: column;
   gap: 24px;
   margin-bottom: 28px;
+}
+
+.live-monitoring-page-topbar {
+  align-items: center;
+  flex-direction: row;
+  justify-content: space-between;
+}
+
+.live-monitoring-page-topbar .topbar-heading {
+  width: auto;
 }
 
 .topbar-heading {
@@ -2962,11 +2973,6 @@ input, select {
   }
 }
 
-.live-monitoring-anchor {
-  margin-bottom: 30px;
-  scroll-margin-top: 20px;
-}
-
 .live-monitoring-section {
   display: grid;
   gap: 18px;
@@ -3536,6 +3542,11 @@ input, select {
 }
 
 @media (max-width: 560px) {
+  .live-monitoring-page-topbar {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
   .live-chart-grid {
     grid-template-columns: minmax(0, 1fr);
   }

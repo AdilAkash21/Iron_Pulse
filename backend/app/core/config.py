@@ -110,14 +110,24 @@ PREDICTION_INTERVAL_SECONDS = float(
 )
 if not 0.1 <= PREDICTION_INTERVAL_SECONDS <= 3600:
     raise ValueError("ML_PREDICTION_INTERVAL_SECONDS must be between 0.1 and 3600")
-CORS_ORIGINS = [
-    origin.strip().rstrip("/")
-    for origin in os.environ.get(
-        "ML_CORS_ORIGINS",
-        "http://localhost:5173,http://127.0.0.1:5173",
-    ).split(",")
-    if origin.strip()
-]
+_DEFAULT_CORS_ORIGINS = (
+    "http://localhost:5173,"
+    "http://127.0.0.1:5173,"
+    "https://ironpulse-five-blush.vercel.app,"
+    "https://ironpulse-adil-dev2.vercel.app"
+)
+_CONFIGURED_CORS_ORIGINS = os.environ.get("ML_CORS_ORIGINS")
+CORS_ORIGINS = list(dict.fromkeys(
+    [
+        origin.strip().rstrip("/")
+        for origin in (
+            f"{_DEFAULT_CORS_ORIGINS},{_CONFIGURED_CORS_ORIGINS}"
+            if _CONFIGURED_CORS_ORIGINS
+            else _DEFAULT_CORS_ORIGINS
+        ).split(",")
+        if origin.strip()
+    ]
+))
 
 DATABASE_PATH = Path(os.environ.get("ML_DATABASE_PATH", str(DATA_DIR / "ml_platform.db")))
 DATABASE_BACKUP_DIR = Path(

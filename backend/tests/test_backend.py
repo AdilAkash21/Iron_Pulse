@@ -481,6 +481,42 @@ def test_upload_accepts_failure_label_dataset_and_preserves_filename(client) -> 
         uploaded_path.unlink(missing_ok=True)
 
 
+def test_upload_uses_binary_anomaly_flag_when_machine_status_is_categorical(client) -> None:
+    filename = f"smart-manufacturing-{uuid4().hex}.csv"
+    uploaded_path = UPLOADED_DATA_DIR / filename
+    dataset_id = None
+    rows = ["timestamp,machine_id,temperature,vibration,machine_status,anomaly_flag"]
+    rows.extend(
+        f"2025-01-{day:02d}T00:00:00Z,M-{day},{20 + day * 0.1},{0.5 + day * 0.01},"
+        f"{'fault' if day % 6 == 0 else 'running'},{int(day % 2 == 0)}"
+        for day in range(1, 25)
+    )
+    try:
+        response = client.post(
+            "/api/datasets/upload",
+            files={"file": (filename, "\n".join(rows).encode(), "text/csv")},
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        dataset_id = body["id"]
+        assert body["target_column"] == "anomaly_flag"
+        assert body["task_type"] == "classification"
+        assert body["feature_count"] == 2
+        assert "failure_prediction" in body["capabilities"]
+        assert uploaded_path.exists()
+    finally:
+        db = SessionLocal()
+        try:
+            if dataset_id is not None:
+                record = db.query(DatasetRecord).filter(DatasetRecord.id == dataset_id).first()
+                if record is not None:
+                    db.delete(record)
+                    db.commit()
+        finally:
+            db.close()
+        uploaded_path.unlink(missing_ok=True)
+
+
 def test_upload_accepts_chronological_unlabeled_sensor_data(client, artifact_cleanup) -> None:
     filename = f"sensor-series-{uuid4().hex}.csv"
     uploaded_path = UPLOADED_DATA_DIR / filename

@@ -73,6 +73,7 @@ TARGET_COLUMN = "Machine failure"
 LEAKAGE_COLUMNS = {"TWF", "HDF", "PWF", "OSF", "RNF"}
 TARGET_CANDIDATES = (
     "machine_failure",
+    "anomaly_flag",
     "machine_status",
     "failure_status",
     "failure_label",
@@ -121,6 +122,9 @@ def detect_target_column(df: pd.DataFrame) -> str | None:
     for candidate in TARGET_CANDIDATES:
         column = columns.get(candidate)
         if column:
+            values = pd.to_numeric(df[column], errors="coerce")
+            if values.isna().any() or set(values.unique()) != {0, 1}:
+                continue
             return column
     return None
 
@@ -284,7 +288,10 @@ def scan_dataset_file(path: Path | str, dataset_name: str | None = None) -> dict
     )
     excluded_names = IDENTIFIER_COLUMNS | TIME_COLUMNS | FAILURE_TIME_COLUMNS | {
         _normalized_column(column) for column in LEAKAGE_COLUMNS
-    } | {"failure_mode", "failure_type"}
+    } | {_normalized_column(column) for column in TARGET_CANDIDATES} | {
+        "failure_mode",
+        "failure_type",
+    }
     excluded = {column for column in df.columns if _normalized_column(column) in excluded_names}
     if target_column:
         excluded.add(target_column)

@@ -61,6 +61,32 @@ def test_sensor_history_is_machine_scoped_and_exposes_rolling_statistics() -> No
     assert processor.status(now=now + timedelta(seconds=9))["machines"][0]["freshness"] == "stale"
 
 
+def test_rolling_statistics_use_only_the_configured_recent_readings() -> None:
+    now = datetime.now(timezone.utc)
+    readings = _readings(now, 7)
+    for index, reading in enumerate(readings):
+        reading["sensor_values"]["temperature_c"] = float(index)
+        reading["model_features"]["Process temperature"] = float(index) + 273.15
+    processor = SensorProcessor(
+        machine_ids=("MACHINE_001",),
+        rolling_window_readings=5,
+    )
+
+    for reading in readings:
+        processor.process(reading)
+
+    summary = processor.summary("MACHINE_001", now=now + timedelta(seconds=30))
+    temperature = summary["sensors"]["temperature_c"]
+
+    assert summary["sample_count"] == 7
+    assert summary["window_sample_count"] == 5
+    assert summary["rolling_window_readings"] == 5
+    assert temperature["minimum"] == 2.0
+    assert temperature["maximum"] == 6.0
+    assert temperature["average"] == 4.0
+    assert temperature["trend_per_second"] == pytest.approx(0.2)
+
+
 def test_sensor_processor_rejects_out_of_order_and_explicitly_reports_capacity() -> None:
     now = datetime.now(timezone.utc)
     processor = SensorProcessor(

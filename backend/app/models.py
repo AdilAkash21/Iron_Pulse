@@ -34,6 +34,7 @@ class DatasetRecord(Base):
     rul_schema_json = Column(Text, default="{}")
     validation_status = Column(String, default="validated")
     file_size_bytes = Column(Integer, default=0)
+    configuration_json = Column(Text, default="{}")
     split_role = Column(String, default="custom")
     generation_metadata_json = Column(Text, default="{}")
     missing_value_count = Column(Integer, default=0)
@@ -64,6 +65,58 @@ class ExperimentRecord(Base):
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     dataset = relationship("DatasetRecord", back_populates="experiments")
+
+
+class TrainingRecord(Base):
+    __tablename__ = "training_records"
+    __table_args__ = (
+        UniqueConstraint("training_job_id", name="uq_training_records_job_id"),
+        Index("ix_training_records_status", "status"),
+        Index("ix_training_records_model_type", "model_type"),
+        Index("ix_training_records_dataset_name", "dataset_name"),
+        Index("ix_training_records_created_at", "created_at"),
+        Index("ix_training_records_is_saved", "is_saved"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    training_job_id = Column(String(128), nullable=False)
+    experiment_name = Column(String, nullable=False)
+    model_name = Column(String, nullable=False)
+    model_type = Column(String, nullable=False)
+    experiment_category = Column(String, nullable=False)
+    dataset_id = Column(Integer, nullable=True)
+    dataset_name = Column(String, nullable=True)
+    dataset_fingerprint = Column(String, nullable=True)
+    dataset_row_count = Column(Integer, nullable=True)
+    dataset_feature_count = Column(Integer, nullable=True)
+    target_column = Column(String, nullable=True)
+    feature_mapping_json = Column(Text, nullable=False, default="{}")
+    selected_features_json = Column(Text, nullable=False, default="[]")
+    preprocessing_config_json = Column(Text, nullable=False, default="{}")
+    model_parameters_json = Column(Text, nullable=False, default="{}")
+    training_config_json = Column(Text, nullable=False, default="{}")
+    evaluation_metrics_json = Column(Text, nullable=False, default="{}")
+    prediction_results_json = Column(Text, nullable=False, default="{}")
+    experiment_ids_json = Column(Text, nullable=False, default="[]")
+    response_json = Column(Text, nullable=True)
+    status = Column(String, nullable=False, default="in_progress")
+    error_details = Column(Text, nullable=True)
+    error_status_code = Column(Integer, nullable=True)
+    logs_json = Column(Text, nullable=False, default="[]")
+    is_saved = Column(Boolean, nullable=False, default=False)
+    parent_record_id = Column(Integer, nullable=True)
+    model_version = Column(String, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+    duration_seconds = Column(Float, nullable=True)
+
+
+class TrainingRecordMigration(Base):
+    __tablename__ = "training_record_migrations"
+
+    key = Column(String, primary_key=True)
+    completed_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
 
 
 class PredictionRecord(Base):
@@ -121,6 +174,9 @@ class MachineRecord(Base):
     machine_type = Column(String, nullable=True)
     data_source = Column(String, nullable=False, default="simulated")
     operating_status = Column(String, nullable=False, default="stopped")
+    current_run_started_at = Column(DateTime(timezone=True), nullable=True)
+    cumulative_runtime_seconds = Column(Float, nullable=False, default=0.0)
+    runtime_updated_at = Column(DateTime(timezone=True), nullable=True)
     registered_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
@@ -189,6 +245,44 @@ class StreamingPredictionRecord(Base):
     rul_status = Column(String, nullable=True)
     model_version = Column(String, nullable=True)
     result_json = Column(Text, nullable=False)
+
+
+class MachineHealthRecord(Base):
+    __tablename__ = "machine_health"
+    __table_args__ = (
+        UniqueConstraint(
+            "session_id",
+            "machine_id",
+            "sequence_number",
+            name="uq_machine_health_session_machine_sequence",
+        ),
+        Index(
+            "ix_machine_health_machine_timestamp",
+            "machine_id",
+            "observation_timestamp",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    session_id = Column(String, ForeignKey("streaming_sessions.id"), nullable=False)
+    machine_id = Column(String, ForeignKey("machines.machine_id"), nullable=False)
+    sequence_number = Column(Integer, nullable=False)
+    observation_timestamp = Column(DateTime, nullable=False)
+    data_source = Column(String, nullable=False)
+    status = Column(String, nullable=False)
+    health_index = Column(Float, nullable=True)
+    raw_health_index = Column(Float, nullable=True)
+    previous_health_index = Column(Float, nullable=True)
+    degradation_rate = Column(Float, nullable=True)
+    degradation_rate_change = Column(Float, nullable=True)
+    degradation_trend = Column(String, nullable=False)
+    baseline_status = Column(String, nullable=False)
+    method = Column(String, nullable=False)
+    model_version = Column(String, nullable=False)
+    reliability = Column(String, nullable=False)
+    observation_json = Column(Text, nullable=False)
+    state_json = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
 class RawSensorReadingRecord(Base):

@@ -3,7 +3,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, File, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -25,8 +25,8 @@ from app.core.config import (
     MQTT_TOPIC_PREFIX,
     MQTT_USERNAME,
     PREDICTION_INTERVAL_SECONDS,
+    SENSOR_ROLLING_WINDOW_READINGS,
     SENSOR_SUMMARY_FLUSH_SECONDS,
-    REPORTS_DIR,
     SENSOR_BUFFER_SECONDS,
     SENSOR_MAX_READINGS_PER_MACHINE,
     SENSOR_REQUIRED_WINDOW_SECONDS,
@@ -35,13 +35,20 @@ from app.core.config import (
 )
 from app.database import init_db
 from app.alert_service import AlertService, router as alert_router, run_alert_monitor
-from app.drift import configure_rul_drift_monitors, get_drift_status, run_drift_monitor, scan_drift_feeds
 from app.analysis import analyze_dataset
-from app.anomaly import detect_anomalies
-from app.forecasting import forecast_sensor
+from app.failure_forecasting import (
+    get_future_failure_forecast_readiness,
+    predict_latest_future_failure,
+    train_future_failure_forecasts,
+    train_future_failure_from_rul,
+)
+from app.health_index import HealthIndexTracker
 
 from app.rul import get_rul_status
 from app.schemas import (
+    DatasetConfigurationRequest,
+    FailureForecastTrainRequest,
+    FeatureEngineeringMode,
     PredictionRequest,
     RULDatasetPredictionRequest,
     RULPredictionRequest,
@@ -68,24 +75,26 @@ from app.prediction_scheduler import (
     PredictionScheduler,
     router as prediction_scheduler_router,
 )
+from app.records_api import router as records_router
 from app.streaming_storage import (
     finish_streaming_session,
-    persist_completed_prediction,
+    record_machine_operating_status,
+    load_latest_health_state,
+    persist_streaming_result,
+    recover_interrupted_machine_runtimes,
     register_machines,
     router as streaming_storage_router,
     register_mqtt_machines,
     run_sensor_storage_worker,
     start_streaming_session,
+    update_machine_runtime_statuses,
 )
 from app.services import (
-    build_experiment_report,
-    build_report,
-    compare_models,
+    archive_uploaded_dataset,
     ensure_default_dataset,
     ensure_training_datasets,
     evaluate_model,
     get_experiments,
-    get_explainability,
     get_overview,
     get_predictions,
     get_preprocessing_summary,
@@ -93,13 +102,17 @@ from app.services import (
     predict_with_latest_model,
     predict_rul,
     predict_rul_dataset,
+    predict_rul_dataset_tail,
+    recommend_dataset_configuration,
     refresh_legacy_upload_metadata,
+    save_dataset_configuration,
     train_model,
     train_rul_model,
     upload_dataset,
 )
+from app.simulator_training import train_simulator_future_failure_forecast
+from app.training_records import ensure_legacy_training_records, run_recorded_training
 
-REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 TRAINING_DATA_DIR.mkdir(parents=True, exist_ok=True)
 logger = logging.getLogger(__name__)
 
@@ -107,6 +120,8 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     init_db()
+    ensure_legacy_training_records()
+    await asyncio.to_thread(recover_interrupted_machine_runtimes)
     ensure_default_dataset()
     ensure_training_datasets()
     refresh_legacy_upload_metadata()
@@ -126,12 +141,39 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     sensor_processor = SensorProcessor(
         machine_ids=registered_machine_ids,
         retention_seconds=SENSOR_BUFFER_SECONDS,
+        rolling_window_readings=SENSOR_ROLLING_WINDOW_READINGS,
         required_history_seconds=SENSOR_REQUIRED_WINDOW_SECONDS,
         stale_after_seconds=SENSOR_STALE_AFTER_SECONDS,
         max_readings_per_machine=SENSOR_MAX_READINGS_PER_MACHINE,
     )
     prediction_engine = StreamingPredictionEngine()
     await prediction_engine.refresh()
+    forecast_status = prediction_engine.status()["future_failure_forecast"]
+    has_live_horizon = any(
+        item["horizon"] == 30.0 and item["unit"] == "minutes"
+        for item in forecast_status["supported_horizons"]
+    )
+    if not has_live_horizon:
+        try:
+            await asyncio.to_thread(
+                run_recorded_training,
+                training_job_id=None,
+                model_type="future_failure_forecast",
+                algorithm="logistic_regression",
+                dataset_id=None,
+                training_config={
+                    "source_mode": "simulator",
+                    "request": {},
+                    "trigger": "application_startup",
+                },
+                execute=train_simulator_future_failure_forecast,
+            )
+            await prediction_engine.refresh()
+        except Exception:
+            logger.exception(
+                "Could not automatically train the simulated live failure forecast."
+            )
+    health_tracker = HealthIndexTracker(state_loader=load_latest_health_state)
     streaming_event_hub = LivePredictionEventHub()
     alert_service = AlertService(
         sensor_processor,
@@ -142,6 +184,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         processor=sensor_processor.process,
         telemetry_publisher=streaming_event_hub.publish_telemetry,
         telemetry_observer=alert_service.process_telemetry,
+        machine_status_observer=record_machine_operating_status,
     )
     raw_ingestion = RawTelemetryIngestionService(
         lambda machine_id: machine_id in registered_machine_ids,
@@ -149,11 +192,12 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     prediction_scheduler = PredictionScheduler(
         sensor_processor,
         prediction_engine,
+        health_tracker=health_tracker,
         interval_seconds=PREDICTION_INTERVAL_SECONDS,
         publish=streaming_event_hub.publish,
         on_prediction=alert_service.process_prediction,
         on_prediction_error=alert_service.process_prediction_error,
-        persist=lambda result: persist_completed_prediction(
+        persist=lambda result: persist_streaming_result(
             result,
             session_id=streaming_session_id,
         ),
@@ -190,7 +234,6 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     application.state.alert_service = alert_service
     application.state.streaming_session_id = streaming_session_id
     application.state.mqtt_bridge = mqtt_bridge
-    drift_task = asyncio.create_task(run_drift_monitor())
     alert_stop_event = asyncio.Event()
     alert_task = asyncio.create_task(
         run_alert_monitor(alert_service, alert_stop_event),
@@ -213,17 +256,16 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         alert_stop_event.set()
         await alert_task
         await simulator.shutdown()
+        await asyncio.to_thread(
+            update_machine_runtime_statuses,
+            simulator.status()["machines"],
+        )
         if mqtt_bridge is not None:
             await mqtt_bridge.stop()
         await prediction_scheduler.stop()
         sensor_processor.flush_minute_summaries()
         storage_stop_event.set()
         await storage_task
-        drift_task.cancel()
-        try:
-            await drift_task
-        except asyncio.CancelledError:
-            logger.info("Stopped scheduled drift monitoring.")
         await asyncio.to_thread(finish_streaming_session, streaming_session_id)
 
 
@@ -236,7 +278,7 @@ app.include_router(prediction_router)
 app.include_router(prediction_scheduler_router)
 app.include_router(streaming_storage_router)
 app.include_router(alert_router)
-app.mount("/reports", StaticFiles(directory=str(REPORTS_DIR)), name="reports")
+app.include_router(records_router)
 app.mount("/training-csvs", StaticFiles(directory=str(TRAINING_DATA_DIR)), name="training-csvs")
 app.add_middleware(
     CORSMiddleware,
@@ -258,8 +300,21 @@ def rul_status(dataset_id: int | None = None) -> dict:
 
 
 @app.post("/api/rul/train")
-def train_rul(request: RULTrainRequest) -> dict:
-    return train_rul_model(request)
+def train_rul(
+    request: RULTrainRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
+    return run_recorded_training(
+        training_job_id=idempotency_key,
+        model_type="rul_regression",
+        algorithm=request.algorithm,
+        dataset_id=request.dataset_id,
+        training_config={
+            "source_mode": "rul",
+            "request": request.model_dump(mode="json"),
+        },
+        execute=lambda: train_rul_model(request),
+    )
 
 
 @app.post("/api/rul/predict")
@@ -272,19 +327,9 @@ def predict_rul_dataset_endpoint(request: RULDatasetPredictionRequest) -> dict:
     return predict_rul_dataset(request)
 
 
-@app.get("/api/drift/status")
-def drift_status(dataset_id: int | None = None) -> dict:
-    return get_drift_status(dataset_id)
-
-
-@app.post("/api/drift/configure")
-def configure_drift() -> dict:
-    return configure_rul_drift_monitors()
-
-
-@app.post("/api/drift/check")
-def check_drift() -> dict:
-    return scan_drift_feeds()
+@app.post("/api/rul/predict/dataset-tail")
+def predict_rul_dataset_tail_endpoint(request: RULDatasetPredictionRequest) -> dict:
+    return predict_rul_dataset_tail(request)
 
 
 @app.get("/api/datasets/{dataset_id}/analysis")
@@ -292,20 +337,119 @@ def dataset_analysis(dataset_id: int) -> dict:
     return analyze_dataset(dataset_id)
 
 
-@app.post("/api/anomaly/detect")
-def anomaly_detect(dataset_id: int, contamination: float = 0.05) -> dict:
-    return detect_anomalies(dataset_id, contamination)
+@app.get("/api/datasets/{dataset_id}/future-failure-forecast/readiness")
+def future_failure_forecast_readiness(dataset_id: int) -> dict:
+    return get_future_failure_forecast_readiness(dataset_id)
 
 
-@app.post("/api/forecast/run")
-def forecast_run(
-    dataset_id: int,
-    sensor_column: str,
-    horizon: int = 10,
-    lag_count: int = 3,
-    machine_id: str | None = None,
+@app.get("/api/datasets/{dataset_id}/mapping-recommendation")
+def dataset_mapping_recommendation(dataset_id: int, task: str = "rul") -> dict:
+    if task not in {"rul", "classification", "future_failure"}:
+        raise HTTPException(status_code=422, detail="task must be rul, classification, or future_failure.")
+    return recommend_dataset_configuration(dataset_id, task)
+
+
+@app.post("/api/failure-forecasts/train")
+async def train_future_failure_forecast(
+    payload: FailureForecastTrainRequest,
+    http_request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict:
-    return forecast_sensor(dataset_id, sensor_column, horizon, lag_count, machine_id)
+    result = await asyncio.to_thread(
+        run_recorded_training,
+        training_job_id=idempotency_key,
+        model_type="future_failure_forecast",
+        algorithm=payload.algorithm,
+        dataset_id=payload.dataset_id,
+        training_config={
+            "source_mode": "direct",
+            "request": payload.model_dump(mode="json"),
+        },
+        execute=lambda: train_future_failure_forecasts(payload),
+    )
+    prediction_engine = getattr(http_request.app.state, "prediction_engine", None)
+    if prediction_engine is not None:
+        await prediction_engine.refresh()
+    return result
+
+
+@app.get("/api/datasets/{dataset_id}/future-failure-risk")
+def future_failure_risk(
+    dataset_id: int,
+    horizon: float = 1,
+    horizon_unit: str = "cycles",
+) -> dict:
+    if horizon_unit not in {"cycles", "hours"}:
+        raise HTTPException(
+            status_code=422,
+            detail="horizon_unit must be cycles or hours.",
+        )
+    return predict_latest_future_failure(
+        dataset_id,
+        horizon=horizon,
+        horizon_unit=horizon_unit,
+    )
+
+
+@app.post("/api/failure-forecasts/train-from-rul")
+async def train_future_failure_forecast_from_rul(
+    payload: FailureForecastTrainRequest,
+    http_request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
+    result = await asyncio.to_thread(
+        run_recorded_training,
+        training_job_id=idempotency_key,
+        model_type="future_failure_forecast",
+        algorithm=payload.algorithm,
+        dataset_id=payload.dataset_id,
+        training_config={
+            "source_mode": "from_rul",
+            "request": payload.model_dump(mode="json"),
+        },
+        execute=lambda: train_future_failure_from_rul(payload),
+    )
+    prediction_engine = getattr(http_request.app.state, "prediction_engine", None)
+    if prediction_engine is not None:
+        await prediction_engine.refresh()
+    return result
+
+
+@app.post("/api/simulator/failure-forecast/train")
+async def train_simulator_failure_forecast(
+    http_request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
+    result = await asyncio.to_thread(
+        run_recorded_training,
+        training_job_id=idempotency_key,
+        model_type="future_failure_forecast",
+        algorithm="logistic_regression",
+        dataset_id=None,
+        training_config={
+            "source_mode": "simulator",
+            "request": {},
+            "trigger": "user_requested",
+        },
+        execute=train_simulator_future_failure_forecast,
+    )
+    prediction_engine = getattr(http_request.app.state, "prediction_engine", None)
+    if prediction_engine is not None:
+        await prediction_engine.refresh()
+    return result
+
+
+@app.put("/api/datasets/{dataset_id}/configuration")
+async def dataset_configuration(
+    dataset_id: int,
+    request: DatasetConfigurationRequest,
+    http_request: Request,
+) -> dict:
+    await asyncio.to_thread(save_dataset_configuration, dataset_id, request)
+    prediction_engine = getattr(http_request.app.state, "prediction_engine", None)
+    if prediction_engine is not None:
+        await prediction_engine.refresh()
+    return await asyncio.to_thread(analyze_dataset, dataset_id)
 
 
 @app.get("/api/datasets")
@@ -313,8 +457,19 @@ def datasets() -> list[dict]:
     return list_datasets()
 
 
+@app.delete("/api/datasets/{dataset_id}")
+async def remove_dataset(dataset_id: int, http_request: Request) -> dict:
+    result = await asyncio.to_thread(archive_uploaded_dataset, dataset_id)
+    prediction_engine = getattr(http_request.app.state, "prediction_engine", None)
+    if prediction_engine is not None:
+        await prediction_engine.refresh()
+    return result
+
+
 @app.post("/api/datasets/upload")
-def upload_csv(file: UploadFile = File(...)) -> dict:
+def upload_csv(
+    file: UploadFile = File(...),
+) -> dict:
     return upload_dataset(file)
 
 
@@ -328,30 +483,9 @@ def preprocessing(dataset_id: int | None = None) -> dict:
     return get_preprocessing_summary(dataset_id)
 
 
-@app.post("/api/compare")
-def compare(dataset_id: int | None = None, algorithms: str | None = None) -> dict:
-    requested = algorithms.split(",") if algorithms else None
-    return compare_models(dataset_id, requested)
-
-
-@app.get("/api/explainability")
-def explainability(dataset_id: int | None = None, algorithm: str | None = None) -> dict:
-    return get_explainability(dataset_id, algorithm)
-
-
-@app.post("/api/report")
-def report(dataset_id: int | None = None) -> dict:
-    return build_report(dataset_id)
-
-
 @app.get("/api/experiments")
 def experiments() -> list[dict]:
     return get_experiments()
-
-
-@app.post("/api/experiments/{experiment_id}/report")
-def experiment_report(experiment_id: int) -> dict:
-    return build_experiment_report(experiment_id)
 
 
 @app.post("/api/train")
@@ -360,19 +494,62 @@ def train(
     algorithm: str = "logistic_regression",
     test_size: float = 0.2,
     random_state: int = 42,
+    feature_set: FeatureEngineeringMode = "baseline",
     request: TrainRequest | None = None,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict:
     if request is not None:
         dataset_id = request.dataset_id if request.dataset_id is not None else dataset_id
         algorithm = request.algorithm
         test_size = request.test_size
         random_state = request.random_state
-    return train_model(dataset_id, algorithm, test_size, random_state)
+        feature_set = request.feature_set
+    training_config = {
+        "source_mode": "classification",
+        "request": {
+            "dataset_id": dataset_id,
+            "algorithm": algorithm,
+            "test_size": test_size,
+            "random_state": random_state,
+            "feature_set": feature_set,
+        },
+    }
+    return run_recorded_training(
+        training_job_id=idempotency_key,
+        model_type="classification",
+        algorithm=algorithm,
+        dataset_id=dataset_id,
+        training_config=training_config,
+        execute=lambda: train_model(
+            dataset_id,
+            algorithm,
+            test_size,
+            random_state,
+            feature_set,
+        ),
+    )
 
 
 @app.post("/api/evaluate")
-def evaluate(experiment_id: int, dataset_id: int) -> dict:
-    return evaluate_model(experiment_id, dataset_id)
+def evaluate(
+    experiment_id: int,
+    dataset_id: int,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
+    return run_recorded_training(
+        training_job_id=idempotency_key,
+        model_type="model_evaluation",
+        algorithm="model evaluation",
+        dataset_id=dataset_id,
+        training_config={
+            "source_mode": "evaluation",
+            "request": {
+                "experiment_id": experiment_id,
+                "dataset_id": dataset_id,
+            },
+        },
+        execute=lambda: evaluate_model(experiment_id, dataset_id),
+    )
 
 
 @app.post("/api/predict")

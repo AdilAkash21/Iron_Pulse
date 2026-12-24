@@ -40,6 +40,7 @@ npm run dev -- --host 127.0.0.1
 ```
 
 Open `http://localhost:5173` for the dashboard. The API documentation is at `http://127.0.0.1:8000/docs`. Stop either service with `Ctrl+C`.
+In local Vite development, the frontend uses same-origin API and WebSocket requests through the Vite proxy to `http://localhost:8000` by default. Set `VITE_API_BASE_URL` to override the API origin or `VITE_API_PROXY_TARGET` to change the proxy target.
 
 The backend reads the benchmark from `data/Default.csv`, discovers additional CSVs in `data/training_sets/`, and keeps its SQLite database and model artifacts under `backend/data/` and `backend/artifacts/`. Generated reports are saved in the project-root `Reports/` folder by default; set `ML_REPORTS_DIR` to choose another writable destination. The local startup command sets uploaded files to `data/Uploaded files/` inside this project, so uploads do not depend on a fixed user or machine path. For a different writable upload destination, set `ML_UPLOADED_DATA_DIR` before starting the backend.
 
@@ -57,7 +58,7 @@ Use the simulator routes in the local API at `http://127.0.0.1:8000/docs`: `GET 
 
 Configure MQTT with `ML_MQTT_ENABLED`, `ML_MQTT_HOST` (default `127.0.0.1`), `ML_MQTT_PORT` (default `1883`), `ML_MQTT_QUEUE_SIZE` (default `1800`), and `ML_MQTT_TOPIC_PREFIX` (default `ironpulse/machines`). Set `ML_MQTT_MACHINE_IDS` to a comma-separated allowlist of real gateway/device IDs, for example `GATEWAY_001,GATEWAY_002`; leave it empty if only the three built-in simulator IDs are used. Broker usernames and passwords must be configured together with `ML_MQTT_USERNAME` and `ML_MQTT_PASSWORD`. TLS can be enabled with `ML_MQTT_TLS_ENABLED=true`; optionally set `ML_MQTT_TLS_CA_CERT`, `ML_MQTT_TLS_CLIENT_CERT`, `ML_MQTT_TLS_CLIENT_KEY`, and only use `ML_MQTT_TLS_INSECURE=true` for controlled troubleshooting. Secrets are read from environment variables and are not returned by status endpoints.
 
-The MQTT bridge subscribes to `{prefix}/+/telemetry` and requires each payload's topic machine ID to match `machine_id`. Payloads must use the same timezone-aware `TelemetryMessage` schema accepted by `POST /api/telemetry`, including `model_features`, `units`, and finite sensor values. Real gateways can map their source fields to this schema, but they must publish the same units and AI4I feature semantics:
+The MQTT bridge subscribes to `{prefix}/+/telemetry` and requires each payload's topic machine ID to match `machine_id`. `POST /api/telemetry` and MQTT accept either the strict `ai4i_2020` schema or `model_schema: "generic_industrial"`. Generic telemetry can omit the built-in sensor fields and simulator metadata, but must include named `model_features`; supply units keyed by the exact model feature names when known. A future-horizon model only runs when all trained feature names are present and any identifiable training units match exactly. IronPulse does not infer unit conversions. Current row-aligned live classification remains restricted to the validated AI4I feature schema. The AI4I gateway mapping is:
 
 | IronPulse field | Required unit/source mapping |
 | --- | --- |
@@ -79,10 +80,11 @@ The MQTT bridge subscribes to `{prefix}/+/telemetry` and requires each payload's
 
 This is an MQTT gateway integration contract, not an OPC-UA/Modbus/PLC driver. It does not claim native protocol support for those systems. PLC, OPC-UA, or Modbus devices need an operator-managed gateway or connector that performs the field mapping and publishes validated MQTT/REST telemetry. Register real IDs explicitly and use broker ACLs, credentials/TLS, least-privilege topics, and network controls appropriate to the deployment.
 
-IronPulse has two ingestion paths:
+IronPulse has three ingestion paths:
 
-- `/api/telemetry` accepts only the canonical validated AI4I `TelemetryMessage` and is the only path that can feed canonical ML features.
+- `/api/telemetry` accepts validated AI4I or generic-industry telemetry. Current-label classification uses the AI4I schema; future-horizon models require exact feature-name compatibility and matching identifiable units.
 - `/api/telemetry/raw` preserves heterogeneous payloads in `raw_sensor_readings` without converting, estimating, or treating them as AI4I features.
+- Generic telemetry does not make a model available by itself; a compatible validated model must first be trained from confirmed dataset mappings.
 
 Raw payloads need envelope fields for `machine_id`, timezone-aware `timestamp`, positive `sequence_number`, `data_source`, and an object of arbitrary channels. The default envelope aliases are `machine_id`, `timestamp`, `sequence_number`, `data_source`, and `sensor_data`. Override them with `ML_SENSOR_FIELD_MAP_JSON`, for example:
 
@@ -122,7 +124,20 @@ The tool validates the payload with the backend `TelemetryMessage` schema and pu
 
 Set `ML_SIMULATOR_INTERVAL_SECONDS` before backend startup to change the default 5-second sensor interval (allowed range: 0.1–3600 seconds); `ML_SIMULATOR_SEED` selects the deterministic random seed.
 
-Sensor ingestion and machine learning run independently. A lifecycle-managed scheduler evaluates each machine's newest accepted reading every 5 seconds by default; configure the interval with `ML_PREDICTION_INTERVAL_SECONDS`. It reuses only a completed classification model whose validated dataset, artifact, fingerprint, target, and ordered features match AI4I 2020. Check `GET /api/streaming/prediction-capabilities`, `GET /api/streaming/prediction-scheduler`, and `GET /api/streaming/predictions/latest`. When no compatible model exists, the scheduler explicitly reports `unsupported` and returns no probability; anomaly, forecasting, and RUL remain unsupported until compatible streaming models and required history are available. Any model output is advisory and does not control equipment.
+Sensor ingestion and machine learning run independently. A lifecycle-managed scheduler evaluates each machine's newest accepted reading every 5 seconds by default; configure the interval with `ML_PREDICTION_INTERVAL_SECONDS`. Existing row-aligned classification still requires the validated AI4I feature schema. Separately, future failure probability uses only validated horizon models trained from confirmed dataset mappings; generic telemetry must provide the exact named features and any identifiable units expected by the model. Check `GET /api/streaming/prediction-capabilities`, `GET /api/streaming/prediction-scheduler`, and `GET /api/streaming/predictions/latest`. Unsupported models and incompatible inputs return no probability. Any model output is advisory and does not control equipment.
+
+### Future failure probability forecasts
+
+The Model Laboratory exposes future-horizon readiness and training for compatible datasets:
+
+- `GET /api/datasets/{dataset_id}/future-failure-forecast/readiness` reports confirmed label, machine, time, and feature mappings.
+- `POST /api/failure-forecasts/train` accepts an algorithm, one or more positive horizons, a horizon unit (`seconds`, `minutes`, `hours`, `days`, or `cycles`), and configurable risk boundaries.
+
+Training requires a confirmed positive/negative failure-label mapping, one machine identifier, one chronological timestamp/cycle column, and mapped sensor or operating-condition features. Each horizon gets its own target and calibrated model: a row is positive only when a verified failure event occurs strictly after that row and within the requested horizon; rows without complete follow-up are censored rather than labeled non-failure. Numeric time values use the explicitly selected unit. Train, validation, and test windows are chronological and horizon windows cannot cross split boundaries. Validation and test Brier score and log loss are reported; live probabilities are enabled only when validation Brier score and log loss both beat a training-prevalence baseline. Unsupported or rejected horizons do not emit probability values.
+
+The existing failure classifier predicts its mapped row-aligned label; it is not a future-horizon estimate. Live Monitoring displays these separately. Multiple validated horizons trained from one dataset are retained together; the live catalog uses the newest forecast-trained dataset, rather than combining unrelated datasets. In generic telemetry, `model_features` names must match the trained feature columns. Any unit detectable from a feature name must also match the corresponding `units` entry exactly; no conversion is assumed. An absent compatible model or mismatched feature/unit returns an unavailable result.
+
+Live Monitoring shows illustrative capacity and operating-range profiles for electric motors (30 kW), air compressors (55 kW), and industrial water pumps (22 kW). It classifies available sensor readings as normal, manageable, highly risky, outside the listed bands, or not measured; the profile is selected from the registered equipment type. Power is shown as a percentage of the example rating when available. The built-in simulator generates profile-aligned, naturally varying normal readings and scenarios that cross the listed bands, including voltage, air delivery, pump flow, and pump head. Simulated readings include a separate, clearly labeled estimate of simulated remaining life in cycles; this is not a trained RUL model and is never attached to real telemetry. Failure probability is not generated for simulator readings; it remains unavailable unless a compatible trained model provides it. These example ranges are not certified machine limits, do not change ML predictions, and do not trigger safety controls. Confirm the equipment type, sensor mapping, units, and manufacturer limits before relying on the indicators; real telemetry that does not provide a measurement remains unclassified.
 
 Configurable advisory alerts are available at `GET|PUT /api/alerts/config` and `GET /api/alerts`. Alerts can be acknowledged or resolved through `POST /api/alerts/{id}/acknowledge` and `POST /api/alerts/{id}/resolve`, and are deduplicated by active machine/category until resolved. Alert thresholds include compatible model failure probability and optional RUL/sensor limits. Alert, stale-sensor, and prediction-failure events are advisory and must not be interpreted as safety determinations. Diagnostic readings can preserve a pre/post-event window; configure pre/post durations and retention with `ML_DIAGNOSTIC_PRE_EVENT_SECONDS`, `ML_DIAGNOSTIC_POST_EVENT_SECONDS`, and `ML_DIAGNOSTIC_RETENTION_DAYS`. Resolved or expired diagnostic evidence follows the cleanup policy and open/acknowledged alerts are retained until lifecycle resolution.
 
@@ -167,22 +182,28 @@ The local Vite proxy remains available when `VITE_API_BASE_URL` is unset. The Ra
 
 ## Dataset scanning and supported capabilities
 
-Upload one or more CSV files through the drop zone beside the active-dataset controls. The backend checks that the file can be read, headers are valid and unique, and the contents have a supported shape. There is no application-level upload-size limit; practical file size is constrained by available disk, memory, and processing time.
+Upload up to 50 files together through the dataset upload control. CSV, TXT, ZIP, XLS, and XLSX are supported; Excel worksheets are normalized for existing pipelines while the original workbook is retained. The combined upload limit defaults to 100 MiB and can be changed with `ML_MAX_UPLOAD_BYTES`; ZIPs are limited to 500 members. Valid files are accepted independently, so a batch can include both accepted and rejected files.
 
-- A complete binary label (0/1) with at least four examples of each class is accepted for failure-prediction training.
-- Unlabeled CSVs with varying numeric sensor features and at least 20 rows can be accepted as anomaly-detection data.
+- Dataset profiling uses column names, types, value patterns, and basic statistics to suggest mappings. Unknown columns are not assigned invented physical meanings; users can review and correct mappings before saving.
+- Failure-prediction training requires a verified binary target, user-confirmed positive and negative classes, at least four examples of each class, and at least one mapped sensor or operating-condition feature. Existing class names need not be 0/1.
+- A failure classifier predicts the row-aligned label. It does not claim a future prediction horizon unless the dataset itself provides a target that supports one; entering a horizon description is not treated as proof of a horizon.
+- Future failure probability is trained as a separate task from verified failure-event transitions, machine IDs, and time/cycle values. Each requested horizon is independently checked for sufficient chronological train/validation/test examples and probability quality; horizons that fail these checks remain unavailable.
+- Multi-file relationships are suggestions based on shared machine-and-time keys. Shared machine IDs or timestamps alone are marked ambiguous, and files are never joined automatically.
+- Unlabeled datasets with varying numeric sensor features and at least 20 rows can be accepted as anomaly-detection data. An anomaly is not a confirmed failure.
 - A monotonically ordered time field can additionally identify time-series/forecasting data. The project currently profiles such data; it does not run a forecasting model.
-- Per-asset time fields and an RUL-like target are marked as RUL candidates; configure and validate an asset-grouped regression model in the RUL workflow before estimates are enabled.
+- RUL requires a verified target, machine identifier, ordered time/cycle field, and confirmed unit; configure and validate an asset-grouped regression model in the RUL workflow before estimates are enabled.
 - Unsupported, unreadable, malformed, or fundamentally incompatible files are rejected with a reason. Missing sensor values and duplicate rows are reported in the data profile.
 
-Capability labels describe data suitability, not a guarantee of predictive quality or production readiness. Accepted datasets remain selectable after upload.
+Capability labels describe data suitability, not a guarantee of predictive quality or production readiness. Accepted datasets remain selectable after upload. Removing an uploaded dataset permanently deletes its source file and hides it from active selection while preserving its experiment history and model artifacts as archived records; archived models are not used for new live predictions. Built-in datasets cannot be removed.
 
 ## Classification workflow
 
 - Preprocessing is fitted as part of the model pipeline: median/mode imputation, numeric scaling, and categorical one-hot encoding.
 - IDs, time keys, failure-mode fields (`TWF`, `HDF`, `PWF`, `OSF`, `RNF`), and failure-mode descriptions are excluded from model features to reduce leakage.
+- For the exact AI4I 2020 six-feature schema, training also offers the opt-in `ai4i_engineered_v1` feature set; it adds temperature difference, mechanical power, torque × tool wear, process/air temperature ratio, and torque/speed ratio. The default remains `baseline`. Zero-denominator ratios are imputed by the regular preprocessing pipeline.
 - Eight classifier choices are available: logistic regression, decision tree, random forest, extra trees, gradient boosting, K-nearest neighbors, linear SVM, and Gaussian naive Bayes.
 - Training uses stratified train, validation, and held-out test splits. Probability calibration is fitted within the training data; the decision threshold is selected on validation data using F2.
+- AI4I benchmark results are synthetic-data experiments and are not evidence of performance on real equipment.
 - The dashboard reports accuracy, precision, recall, F1/F2, specificity, balanced accuracy, false-negative rate/count, confusion matrix, Brier score, ROC-AUC, and average precision where defined.
 - Algorithm comparison ranks models on a validation split and does not use the test split. Evaluating a model on its source dataset uses only its held-out test partition; evaluating on another compatible labeled dataset uses that dataset as an external evaluation set.
 - Prediction requires a model trained on the currently selected dataset and an input value for every model feature. Prediction history is retained in SQLite.
@@ -196,6 +217,7 @@ RUL regression is a separate task from binary failure classification. It support
 - The test-set MAE must beat a median-RUL baseline and include at least two held-out assets before the estimate endpoint is enabled. Otherwise, metrics are retained but no estimates are returned.
 - Supported regressors are Random Forest, Extra Trees, and Gradient Boosting. Evaluation reports MAE, RMSE, and R² on held-out assets.
 - Prediction accepts one current sensor feature vector with the exact fields used during training. Estimates are advisory, clamped to non-negative values, and returned in the configured target unit.
+- The dashboard keeps live Health Index degradation estimates separate from historical regression results. A dataset-tail estimate uses each held-out test asset's latest non-failure row; it is retrospective and is not a current-machine estimate.
 - Passing this prototype quality gate is not a site-approved error threshold or proof of operational safety. Validate on representative independent assets with domain experts before operational use.
 - NASA C-MAPSS `train_FD001.txt` through `train_FD004.txt` are recognized as run-to-failure training sets. Their cycle-based targets are derived per engine as `max(time_in_cycles) - time_in_cycles`. This endpoint-derived mode is restricted to the recognized C-MAPSS training-file structure; partial `test_FD00x` histories are not treated as run-to-failure training data.
 
@@ -220,10 +242,20 @@ Numeric and categorical feature distributions are compared with Population Stabi
 
 ## API highlights
 
-- `POST /api/datasets/upload` — scan, validate, and register a CSV or TXT tabular dataset
+- `GET /api/records` — paginated training history with search, status/model/category/saved/date filters, sorting, and summary counts
+- `GET /api/records/{record_id}` — stored configuration, metrics, results, and training logs without filesystem paths
+- `PATCH /api/records/{record_id}/save` and `POST /api/records/bulk-save` — persist saved status
+- `DELETE /api/records/{record_id}` and `POST /api/records/bulk-delete` — permanently remove only the selected Records entries; linked experiments, model artifacts, datasets, and prediction history are preserved
+- `POST /api/records/{record_id}/rerun` — rerun a supported experiment with its saved configuration; replacement datasets must match the original fingerprint
+- `POST /api/records/compare` — compare completed records only when task, dataset, target, and evaluation conditions match
+- Records automatically capture classification, RUL, future-failure, simulator forecast training, and model evaluation attempts, including failed and in-progress runs. Existing experiment history is imported once. Live Monitoring inference is not represented as a training record.
+- `POST /api/datasets/upload` — scan, validate, and register one or more CSV, TXT, ZIP, XLS, or XLSX uploads
+- `DELETE /api/datasets/{dataset_id}` — permanently remove an uploaded dataset file from active selection while preserving linked training history as archived records
+- `GET /api/datasets/{dataset_id}/analysis` and `PUT /api/datasets/{dataset_id}/configuration` — inspect the dataset profile and save reviewed column mappings
 - `GET /api/datasets` and `GET /api/overview` — dataset catalogue and active profile
 - `POST /api/train` — train and persist a classification experiment
-- `POST /api/rul/train` and `POST /api/rul/predict` — train, validate, and use an asset-grouped RUL regression model
+- `GET /api/datasets/{dataset_id}/future-failure-forecast/readiness` and `POST /api/failure-forecasts/train` — assess mapped event/time data and train per-horizon future-failure models
+- `POST /api/rul/train`, `POST /api/rul/predict`, and `POST /api/rul/predict/dataset-tail` — train, validate, and use an asset-grouped RUL regression model; dataset-tail results are retrospective held-out estimates
 - `GET /api/rul/status?dataset_id=...` — report whether validated RUL estimates are enabled
 - `POST /api/drift/configure`, `GET /api/drift/status`, and `POST /api/drift/check` — configure all RUL baselines, inspect monitoring, and run a check immediately
 - `POST /api/compare?dataset_id=...` — compare classifiers on validation data

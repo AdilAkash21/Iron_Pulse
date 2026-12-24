@@ -31,6 +31,7 @@ def _migrate_existing_schema() -> None:
             "rul_schema_json": "TEXT DEFAULT '{}'",
             "validation_status": "VARCHAR DEFAULT 'validated'",
             "file_size_bytes": "INTEGER DEFAULT 0",
+            "configuration_json": "TEXT DEFAULT '{}'",
             "split_role": "VARCHAR DEFAULT 'custom'",
             "generation_metadata_json": "TEXT DEFAULT '{}'",
         },
@@ -46,6 +47,9 @@ def _migrate_existing_schema() -> None:
             "name": "VARCHAR",
             "equipment_type": "VARCHAR",
             "location": "VARCHAR",
+            "current_run_started_at": "DATETIME",
+            "cumulative_runtime_seconds": "FLOAT NOT NULL DEFAULT 0",
+            "runtime_updated_at": "DATETIME",
         },
     }
     with engine.begin() as connection:

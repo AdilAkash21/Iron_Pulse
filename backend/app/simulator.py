@@ -13,6 +13,12 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.ai4i_features import AI4I_FEATURE_NAMES
+from app.streaming_storage import (
+    get_machine_runtime_status,
+    update_machine_runtime_statuses,
+)
+
 logger = logging.getLogger(__name__)
 
 ScenarioName = Literal[
@@ -25,36 +31,61 @@ ScenarioName = Literal[
     "recovery",
 ]
 
-AI4I_FEATURE_NAMES = (
-    "Type",
-    "Air temperature",
-    "Process temperature",
-    "Rotational speed",
-    "Torque",
-    "Tool wear",
-)
+MACHINE_EQUIPMENT_TYPES = ("Motor", "Compressor", "Pump")
+_OPERATING_PROFILES = {
+    "Pump": {
+        "capacity_kw": 22.0,
+        "temperature_c": 45.0,
+        "pressure_bar": 5.0,
+        "flow_rate_m3_h": 100.0,
+        "pump_head_m": 40.0,
+    },
+    "Compressor": {
+        "capacity_kw": 55.0,
+        "temperature_c": 72.0,
+        "pressure_bar": 8.0,
+        "air_delivery_m3_min": 9.5,
+    },
+    "Motor": {
+        "capacity_kw": 30.0,
+        "temperature_c": 55.0,
+        "pressure_bar": 5.0,
+        "voltage_v": 400.0,
+    },
+}
 
 
 class SensorValues(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    temperature_c: float
-    air_temperature_c: float
-    vibration_mm_s: float
-    pressure_bar: float
-    rotational_speed_rpm: float
-    torque_nm: float
-    current_a: float
-    power_kw: float
-    load_fraction: float
-    tool_wear_min: float
+    temperature_c: float | None = None
+    air_temperature_c: float | None = None
+    vibration_mm_s: float | None = None
+    pressure_bar: float | None = None
+    rotational_speed_rpm: float | None = None
+    torque_nm: float | None = None
+    current_a: float | None = None
+    power_kw: float | None = None
+    load_fraction: float | None = None
+    tool_wear_min: float | None = None
+    voltage_v: float | None = None
+    air_delivery_m3_min: float | None = None
+    flow_rate_m3_h: float | None = None
+    pump_head_m: float | None = None
 
     @field_validator("*")
     @classmethod
-    def values_must_be_finite(cls, value: float) -> float:
-        if not math.isfinite(value):
+    def values_must_be_finite(cls, value: float | None) -> float | None:
+        if value is not None and not math.isfinite(value):
             raise ValueError("sensor values must be finite numbers")
         return value
+
+
+class SimulationEstimate(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    source: Literal["simulator"] = "simulator"
+    remaining_useful_life_cycles: int = Field(ge=0)
 
 
 class TelemetryMessage(BaseModel):
@@ -64,14 +95,15 @@ class TelemetryMessage(BaseModel):
     timestamp: datetime
     sequence_number: int = Field(gt=0)
     data_source: Literal["simulated", "mqtt", "rest"]
-    model_schema: Literal["ai4i_2020"] = "ai4i_2020"
-    scenario: ScenarioName
-    operating_status: Literal["running", "failed", "recovering"]
-    simulated_failure_event: bool
-    abnormal_behavior: bool
-    sensor_values: SensorValues
+    model_schema: Literal["ai4i_2020", "generic_industrial"] = "ai4i_2020"
+    scenario: ScenarioName | None = None
+    operating_status: Literal["running", "failed", "recovering"] | None = None
+    simulated_failure_event: bool | None = None
+    abnormal_behavior: bool | None = None
+    sensor_values: SensorValues = Field(default_factory=SensorValues)
     model_features: dict[str, str | float]
-    units: dict[str, str]
+    units: dict[str, str] = Field(default_factory=dict)
+    simulation_estimate: SimulationEstimate | None = None
 
     @field_validator("machine_id")
     @classmethod
@@ -91,10 +123,32 @@ class TelemetryMessage(BaseModel):
 
     @model_validator(mode="after")
     def validate_ai4i_mapping(self) -> "TelemetryMessage":
+        if self.simulation_estimate is not None and self.data_source != "simulated":
+            raise ValueError("simulation estimates are only valid for simulated telemetry")
+        if not self.model_features:
+            raise ValueError("model_features must contain at least one named model input")
+        if any(not name.strip() for name in self.model_features):
+            raise ValueError("model feature names cannot be empty")
+        for name, value in self.model_features.items():
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(f"model feature {name} must be finite")
+            if isinstance(value, str) and not value.strip():
+                raise ValueError(f"model feature {name} cannot be blank")
+        if self.model_schema == "generic_industrial":
+            return self
         if set(self.model_features) != set(AI4I_FEATURE_NAMES):
-            raise ValueError("model_features must match the AI4I 2020 feature schema")
+            raise ValueError("AI4I model_features must match the AI4I 2020 feature schema")
         if self.model_features["Type"] not in {"L", "M", "H"}:
             raise ValueError("AI4I Type must be L, M, or H")
+
+        if (
+            self.sensor_values.air_temperature_c is None
+            or self.sensor_values.temperature_c is None
+            or self.sensor_values.rotational_speed_rpm is None
+            or self.sensor_values.torque_nm is None
+            or self.sensor_values.tool_wear_min is None
+        ):
+            raise ValueError("AI4I telemetry requires its corresponding sensor measurements")
 
         corresponding_values = {
             "Air temperature": self.sensor_values.air_temperature_c + 273.15,
@@ -129,6 +183,18 @@ class TelemetryMessage(BaseModel):
         }
         if any(self.units.get(key) != unit for key, unit in required_units.items()):
             raise ValueError("telemetry units do not match the declared measurement schema")
+        optional_units = {
+            "voltage_v": "V",
+            "air_delivery_m3_min": "m³/min",
+            "flow_rate_m3_h": "m³/h",
+            "pump_head_m": "m",
+        }
+        if any(
+            getattr(self.sensor_values, field_name) is not None
+            and self.units.get(field_name) != unit
+            for field_name, unit in optional_units.items()
+        ):
+            raise ValueError("optional telemetry units do not match the declared measurements")
         return self
 
 
@@ -146,14 +212,24 @@ class IntervalRequest(BaseModel):
 
 
 class MachineSimulator:
-    def __init__(self, machine_id: str, machine_type: str, seed: int) -> None:
+    def __init__(
+        self,
+        machine_id: str,
+        machine_type: str,
+        seed: int,
+        equipment_type: str | None = None,
+    ) -> None:
+        if equipment_type is not None and equipment_type not in _OPERATING_PROFILES:
+            raise ValueError(f"unsupported simulated equipment type: {equipment_type}")
         self.machine_id = machine_id
         self.machine_type = machine_type
+        self.equipment_type = equipment_type
         self._random = random.Random(seed)
         self.sequence_number = 0
         self.scenario: ScenarioName = "normal"
         self.abnormal_behavior = False
         self._deterioration = 0.0
+        self._load_variation = 0.0
         self._tool_wear = 0.0
         self._scenario_steps = 0
 
@@ -183,6 +259,11 @@ class MachineSimulator:
             self._deterioration = max(0.0, self._deterioration - 0.025)
             if self._deterioration < 1e-9:
                 self._deterioration = 0.0
+        elif self.equipment_type is not None and scenario != "failure":
+            self._deterioration = min(1.0, self._deterioration + 0.00005)
+
+        if self.equipment_type is not None:
+            return self._next_profile_reading(scenario)
 
         type_index = {"L": 0, "M": 1, "H": 2}[self.machine_type]
         load_fraction = (0.42, 0.54, 0.66)[type_index]
@@ -297,6 +378,261 @@ class MachineSimulator:
             self.scenario = "normal"
         return message.model_dump(mode="json")
 
+    def _next_profile_reading(self, scenario: ScenarioName) -> dict:
+        profile = _OPERATING_PROFILES[self.equipment_type]
+        type_index = {"L": 0, "M": 1, "H": 2}[self.machine_type]
+        base_load = (0.42, 0.54, 0.66)[type_index]
+        self._load_variation = min(
+            0.04,
+            max(
+                -0.04,
+                self._load_variation * 0.72 + self._random.uniform(-0.025, 0.025),
+            ),
+        )
+        scenario_load = (
+            0.22
+            if scenario == "sudden_change" and self._scenario_steps >= 2
+            else 0.0
+        )
+        abnormal_load = 0.2 if self.abnormal_behavior else 0.0
+        load_fraction = min(
+            1.2,
+            base_load
+            + self._deterioration * 0.16
+            + scenario_load
+            + abnormal_load
+            + self._load_variation,
+        )
+        load_increase = load_fraction - base_load
+
+        air_temperature_c = 22.0 + type_index * 1.2 + self._random.uniform(-0.3, 0.3)
+        temperature_rise = (
+            min(40.0, self._scenario_steps * 1.5)
+            if scenario == "temperature_rise"
+            else 0.0
+        )
+        temperature_c = (
+            profile["temperature_c"]
+            + self._deterioration * 40.0
+            + load_increase * 12.0
+            + temperature_rise
+            + (8.0 if self.abnormal_behavior else 0.0)
+            + self._random.uniform(-0.6, 0.6)
+        )
+        vibration_mm_s = (
+            1.5
+            + self._deterioration * 3.5
+            + (
+                min(8.0, self._scenario_steps * 0.12)
+                if scenario == "vibration_rise"
+                else 0.0
+            )
+            + (4.0 if self.abnormal_behavior else 0.0)
+            + load_increase * 0.8
+            + self._random.uniform(-0.12, 0.12)
+        )
+        rotational_speed = (
+            1450.0
+            - self._deterioration * 250.0
+            - load_increase * 180.0
+        )
+        operating_status: Literal["running", "failed", "recovering"] = "running"
+        if scenario == "failure":
+            rotational_speed = 0.0
+            operating_status = "failed"
+        elif scenario == "recovery":
+            operating_status = "recovering"
+        else:
+            self._tool_wear = min(253.0, self._tool_wear + 0.4)
+
+        if rotational_speed:
+            rotational_speed += self._random.uniform(-10.0, 10.0)
+        capacity_kw = profile["capacity_kw"]
+        power_kw = capacity_kw * load_fraction if operating_status != "failed" else 0.0
+        torque_nm = (
+            power_kw * 1000.0 / (rotational_speed * (2.0 * math.pi / 60.0))
+            if rotational_speed
+            else 0.0
+        )
+        voltage_v = None
+        if self.equipment_type == "Motor":
+            voltage_v = (
+                profile["voltage_v"]
+                - self._deterioration * 45.0
+                - load_increase * 100.0
+                + self._random.uniform(-1.5, 1.5)
+            )
+            if operating_status == "failed":
+                voltage_v = 0.0
+        current_voltage = voltage_v if voltage_v and voltage_v > 0 else 400.0
+        current_a = (
+            power_kw * 1000.0 / (math.sqrt(3.0) * current_voltage * 0.8)
+            if power_kw
+            else 0.0
+        )
+
+        pressure_bar = (
+            profile["pressure_bar"]
+            + load_increase * 0.35
+            + self._random.uniform(-0.08, 0.08)
+        )
+        if self.equipment_type == "Compressor":
+            pressure_bar += (
+                self._deterioration * 1.4
+                + scenario_load * 1.5
+                + self._load_variation * 1.5
+                + self._random.uniform(-0.12, 0.12)
+            )
+            if operating_status == "failed":
+                pressure_bar = 0.0
+
+        flow_rate_m3_h = None
+        pump_head_m = None
+        if self.equipment_type == "Pump":
+            flow_rate_m3_h = (
+                profile["flow_rate_m3_h"]
+                - self._deterioration * 42.0
+                - load_increase * 24.0
+                + self._random.uniform(-1.2, 1.2)
+            )
+            pump_head_m = (
+                profile["pump_head_m"]
+                - self._deterioration * 13.0
+                - load_increase * 8.0
+                + self._random.uniform(-0.6, 0.6)
+            )
+            if operating_status == "failed":
+                flow_rate_m3_h = 0.0
+                pump_head_m = 0.0
+
+        air_delivery_m3_min = None
+        if self.equipment_type == "Compressor":
+            air_delivery_m3_min = (
+                profile["air_delivery_m3_min"]
+                - self._deterioration * 3.5
+                - load_increase * 1.5
+                + self._random.uniform(-0.15, 0.15)
+            )
+            if operating_status == "failed":
+                air_delivery_m3_min = 0.0
+
+        sensor_values = {
+            "temperature_c": round(temperature_c, 3),
+            "air_temperature_c": round(air_temperature_c, 3),
+            "vibration_mm_s": round(vibration_mm_s, 3),
+            "pressure_bar": round(pressure_bar, 3),
+            "rotational_speed_rpm": round(rotational_speed, 3),
+            "torque_nm": round(torque_nm, 3),
+            "current_a": round(current_a, 3),
+            "power_kw": round(power_kw, 3),
+            "load_fraction": round(load_fraction, 3),
+            "tool_wear_min": round(self._tool_wear, 3),
+            "voltage_v": round(voltage_v, 3) if voltage_v is not None else None,
+            "air_delivery_m3_min": (
+                round(air_delivery_m3_min, 3)
+                if air_delivery_m3_min is not None
+                else None
+            ),
+            "flow_rate_m3_h": round(flow_rate_m3_h, 3) if flow_rate_m3_h is not None else None,
+            "pump_head_m": round(pump_head_m, 3) if pump_head_m is not None else None,
+        }
+        model_features: dict[str, str | float] = {
+            "Type": self.machine_type,
+            "Air temperature": round(air_temperature_c + 273.15, 3),
+            "Process temperature": round(temperature_c + 273.15, 3),
+            "Rotational speed": round(rotational_speed, 3),
+            "Torque": round(torque_nm, 3),
+            "Tool wear": round(self._tool_wear, 3),
+        }
+        message = TelemetryMessage(
+            machine_id=self.machine_id,
+            timestamp=datetime.now(timezone.utc),
+            sequence_number=self.sequence_number,
+            data_source="simulated",
+            scenario=scenario,
+            operating_status=operating_status,
+            simulated_failure_event=scenario == "failure",
+            abnormal_behavior=self.abnormal_behavior,
+            sensor_values=sensor_values,
+            model_features=model_features,
+            simulation_estimate=self._simulation_estimate(
+                scenario,
+                min(1.0, temperature_rise / 40.0),
+                min(1.0, self._scenario_steps * 0.12 / 8.0)
+                if scenario == "vibration_rise"
+                else 0.0,
+            ),
+            units={
+                "temperature_c": "°C",
+                "air_temperature_c": "°C",
+                "vibration_mm_s": "mm/s",
+                "pressure_bar": "bar",
+                "rotational_speed_rpm": "rpm",
+                "torque_nm": "Nm",
+                "current_a": "A",
+                "power_kw": "kW",
+                "load_fraction": "fraction",
+                "tool_wear_min": "min",
+                "voltage_v": "V",
+                "air_delivery_m3_min": "m³/min",
+                "flow_rate_m3_h": "m³/h",
+                "pump_head_m": "m",
+                "Air temperature": "K",
+                "Process temperature": "K",
+                "Rotational speed": "rpm",
+                "Torque": "Nm",
+                "Tool wear": "min",
+            },
+        )
+        if scenario == "recovery" and self._deterioration == 0:
+            self.scenario = "normal"
+        return message.model_dump(mode="json")
+
+    def _simulation_estimate(
+        self,
+        scenario: ScenarioName,
+        temperature_stress: float,
+        vibration_stress: float,
+    ) -> SimulationEstimate:
+        if scenario == "failure":
+            return SimulationEstimate(
+                remaining_useful_life_cycles=0,
+            )
+
+        if scenario == "gradual_deterioration":
+            scenario_stress = self._deterioration
+        elif scenario == "sudden_change" and self._scenario_steps >= 2:
+            scenario_stress = 0.4
+        else:
+            scenario_stress = 0.0
+        abnormal_stress = 0.7 if self.abnormal_behavior else 0.0
+        stress = min(
+            1.0,
+            max(
+                self._deterioration,
+                temperature_stress,
+                vibration_stress,
+                scenario_stress,
+                abnormal_stress,
+            ),
+        )
+        deterioration_rate = (
+            0.015
+            if scenario == "gradual_deterioration"
+            else 0.00005
+        )
+        projected_rate = (
+            deterioration_rate
+            + max(0.0, stress - self._deterioration) * 0.0015
+        )
+        remaining_cycles = max(
+            1,
+            math.ceil((1.0 - self._deterioration) / projected_rate),
+        )
+        return SimulationEstimate(
+            remaining_useful_life_cycles=remaining_cycles,
+        )
+
 
 @dataclass
 class _MachineState:
@@ -327,6 +663,7 @@ class SimulatorManager:
                     machine_id=f"MACHINE_{index + 1:03d}",
                     machine_type=machine_types[index],
                     seed=seed + index,
+                    equipment_type=MACHINE_EQUIPMENT_TYPES[index],
                 )
             )
             for index in range(3)
@@ -381,6 +718,10 @@ class SimulatorManager:
             await asyncio.gather(*tasks)
         return self.status()
 
+    async def restart(self, machine_id: str | None = None) -> dict:
+        await self.stop(machine_id)
+        return await self.start(machine_id)
+
     async def pause(self, machine_id: str | None = None) -> dict:
         for state in self._select_machines(machine_id):
             if state.running:
@@ -421,9 +762,9 @@ class SimulatorManager:
     def status(self, machine_id: str | None = None) -> dict:
         machines = self._select_machines(machine_id)
         machine_statuses = []
-        equipment_types = ("Pump", "Compressor", "Motor")
         for index, state in enumerate(machines):
             machine_index = tuple(self._machines).index(state.simulator.machine_id)
+            equipment_type = MACHINE_EQUIPMENT_TYPES[machine_index]
             if state.last_error is not None:
                 machine_state = "error"
             elif state.paused:
@@ -435,8 +776,8 @@ class SimulatorManager:
             machine_statuses.append(
                 {
                     "machine_id": state.simulator.machine_id,
-                    "name": f"{equipment_types[machine_index]} {machine_index + 1}",
-                    "equipment_type": equipment_types[machine_index],
+                    "name": f"{equipment_type} {machine_index + 1}",
+                    "equipment_type": equipment_type,
                     "location": f"Zone {machine_index + 1}",
                     "machine_type": state.simulator.machine_type,
                     "state": machine_state,
@@ -509,12 +850,33 @@ def _validate_machine(manager: SimulatorManager, machine_id: str) -> None:
         raise HTTPException(status_code=404, detail=f"Unknown machine: {machine_id}")
 
 
+def _include_machine_runtime(status: dict) -> dict:
+    machines = status["machines"]
+    runtime_by_machine = get_machine_runtime_status(
+        [machine["machine_id"] for machine in machines]
+    )
+    for machine in machines:
+        machine.update(runtime_by_machine.get(
+            machine["machine_id"],
+            {
+                "current_run_started_at": None,
+                "cumulative_runtime_seconds": 0.0,
+            },
+        ))
+    return status
+
+
+async def _record_and_include_machine_runtime(status: dict) -> dict:
+    await asyncio.to_thread(update_machine_runtime_statuses, status["machines"])
+    return _include_machine_runtime(status)
+
+
 @router.get("/api/simulator/status")
 def simulator_status(request: Request, machine_id: str | None = None) -> dict:
     manager = _manager(request)
     if machine_id is not None:
         _validate_machine(manager, machine_id)
-    return manager.status(machine_id)
+    return _include_machine_runtime(manager.status(machine_id))
 
 
 @router.post("/api/simulator/start")
@@ -522,7 +884,7 @@ async def start_simulator(request: Request, machine_id: str | None = None) -> di
     manager = _manager(request)
     if machine_id is not None:
         _validate_machine(manager, machine_id)
-    return await manager.start(machine_id)
+    return await _record_and_include_machine_runtime(await manager.start(machine_id))
 
 
 @router.post("/api/simulator/stop")
@@ -530,7 +892,15 @@ async def stop_simulator(request: Request, machine_id: str | None = None) -> dic
     manager = _manager(request)
     if machine_id is not None:
         _validate_machine(manager, machine_id)
-    return await manager.stop(machine_id)
+    return await _record_and_include_machine_runtime(await manager.stop(machine_id))
+
+
+@router.post("/api/simulator/restart")
+async def restart_simulator(request: Request, machine_id: str | None = None) -> dict:
+    manager = _manager(request)
+    if machine_id is not None:
+        _validate_machine(manager, machine_id)
+    return await _record_and_include_machine_runtime(await manager.restart(machine_id))
 
 
 @router.post("/api/simulator/pause")
@@ -538,7 +908,7 @@ async def pause_simulator(request: Request, machine_id: str | None = None) -> di
     manager = _manager(request)
     if machine_id is not None:
         _validate_machine(manager, machine_id)
-    return await manager.pause(machine_id)
+    return await _record_and_include_machine_runtime(await manager.pause(machine_id))
 
 
 @router.post("/api/simulator/resume")
@@ -546,33 +916,37 @@ async def resume_simulator(request: Request, machine_id: str | None = None) -> d
     manager = _manager(request)
     if machine_id is not None:
         _validate_machine(manager, machine_id)
-    return await manager.resume(machine_id)
+    return await _record_and_include_machine_runtime(await manager.resume(machine_id))
 
 
 @router.put("/api/simulator/scenario")
 def set_simulator_scenario(request: Request, payload: ScenarioRequest) -> dict:
     manager = _manager(request)
     _validate_machine(manager, payload.machine_id)
-    return manager.set_scenario(payload.machine_id, payload.scenario)
+    return _include_machine_runtime(
+        manager.set_scenario(payload.machine_id, payload.scenario)
+    )
 
 
 @router.post("/api/simulator/abnormal")
 def trigger_simulator_abnormal(request: Request, payload: MachineRequest) -> dict:
     manager = _manager(request)
     _validate_machine(manager, payload.machine_id)
-    return manager.trigger_abnormal(payload.machine_id)
+    return _include_machine_runtime(manager.trigger_abnormal(payload.machine_id))
 
 
 @router.post("/api/simulator/restore")
 def restore_simulator_normal(request: Request, payload: MachineRequest) -> dict:
     manager = _manager(request)
     _validate_machine(manager, payload.machine_id)
-    return manager.restore_normal(payload.machine_id)
+    return _include_machine_runtime(manager.restore_normal(payload.machine_id))
 
 
 @router.put("/api/simulator/interval")
 def set_simulator_interval(request: Request, payload: IntervalRequest) -> dict:
-    return _manager(request).set_interval(payload.interval_seconds)
+    return _include_machine_runtime(
+        _manager(request).set_interval(payload.interval_seconds)
+    )
 
 
 def create_simulator_from_environment() -> SimulatorManager:

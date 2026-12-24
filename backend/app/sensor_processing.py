@@ -44,17 +44,21 @@ class SensorProcessor:
         machine_ids: Iterable[str],
         *,
         retention_seconds: float = 900,
+        rolling_window_readings: int = 5,
         required_history_seconds: float = 0,
         stale_after_seconds: float = 30,
         max_readings_per_machine: int = 10000,
     ) -> None:
         if retention_seconds <= 0 or required_history_seconds < 0:
             raise ValueError("sensor history windows must be positive")
+        if rolling_window_readings < 1:
+            raise ValueError("rolling_window_readings must be positive")
         if stale_after_seconds <= 0:
             raise ValueError("stale_after_seconds must be positive")
         if max_readings_per_machine < 1:
             raise ValueError("max_readings_per_machine must be positive")
         self.retention_seconds = retention_seconds
+        self.rolling_window_readings = rolling_window_readings
         self.required_history_seconds = required_history_seconds
         self.stale_after_seconds = stale_after_seconds
         self.max_readings_per_machine = max_readings_per_machine
@@ -124,6 +128,20 @@ class SensorProcessor:
         readings = self._machine_history(machine_id).readings
         return readings[-1].model_copy(deep=True) if readings else None
 
+    def recent_readings(
+        self,
+        machine_id: str,
+        *,
+        limit: int,
+    ) -> list[TelemetryMessage]:
+        if limit < 1:
+            raise ValueError("reading limit must be positive")
+        readings = self._machine_history(machine_id).readings
+        return [
+            reading.model_copy(deep=True)
+            for reading in list(readings)[-limit:]
+        ]
+
     def pending_minute_summaries(self) -> list[dict]:
         return self.minute_aggregator.pending()
 
@@ -158,9 +176,12 @@ class SensorProcessor:
         for field_name in sensor_fields:
             for lag in range(1, lag_count + 1):
                 reading = readings[-1 - lag]
-                result[f"{field_name}_lag_{lag}"] = float(
-                    getattr(reading.sensor_values, field_name)
-                )
+                value = getattr(reading.sensor_values, field_name)
+                if value is None:
+                    raise InsufficientSensorHistory(
+                        f"{machine_id} has no readings for sensor field {field_name}."
+                    )
+                result[f"{field_name}_lag_{lag}"] = float(value)
         return result
 
     def summary(
@@ -175,6 +196,8 @@ class SensorProcessor:
             return {
                 "machine_id": machine_id,
                 "sample_count": 0,
+                "window_sample_count": 0,
+                "rolling_window_readings": self.rolling_window_readings,
                 "last_reading_at": None,
                 "freshness": "never_received",
                 "age_seconds": None,
@@ -189,15 +212,22 @@ class SensorProcessor:
         if current_time.tzinfo is None or current_time.utcoffset() is None:
             raise ValueError("status time must include a timezone")
         current_time = current_time.astimezone(timezone.utc)
+        window_readings = readings[-self.rolling_window_readings :]
         latest = readings[-1]
         age_seconds = max((current_time - latest.timestamp).total_seconds(), 0.0)
         sensor_statistics = {}
+        missing_sensor_fields = []
         for field_name in SENSOR_FIELDS:
-            values = [
-                float(getattr(reading.sensor_values, field_name))
-                for reading in readings
+            measurements = [
+                (reading.timestamp, float(value))
+                for reading in window_readings
+                if (value := getattr(reading.sensor_values, field_name)) is not None
             ]
-            elapsed = (readings[-1].timestamp - readings[0].timestamp).total_seconds()
+            if not measurements:
+                missing_sensor_fields.append(field_name)
+                continue
+            values = [value for _, value in measurements]
+            elapsed = (measurements[-1][0] - measurements[0][0]).total_seconds()
             trend_per_second = (
                 (values[-1] - values[0]) / elapsed
                 if len(values) > 1 and elapsed > 0
@@ -223,12 +253,14 @@ class SensorProcessor:
         return {
             "machine_id": machine_id,
             "sample_count": len(readings),
+            "window_sample_count": len(window_readings),
+            "rolling_window_readings": self.rolling_window_readings,
             "last_reading_at": latest.timestamp.isoformat(),
             "freshness": "stale" if age_seconds > self.stale_after_seconds else "current",
             "age_seconds": round(age_seconds, 3),
             "buffer_full": history.buffer_full,
             "retention_seconds": self.effective_retention_seconds,
-            "missing_sensor_fields": [],
+            "missing_sensor_fields": missing_sensor_fields,
             "data_source": latest.data_source,
             "operating_status": latest.operating_status,
             "sensors": sensor_statistics,

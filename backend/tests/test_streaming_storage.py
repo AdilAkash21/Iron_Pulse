@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from app.database import Base
 from app.models import (
     DatasetRecord,
     ExperimentRecord,
+    MachineHealthRecord,
     MachineRecord,
     StreamingSessionRecord,
     StreamingPredictionRecord,
@@ -117,6 +119,100 @@ def test_completed_prediction_is_saved_and_exported(tmp_path, monkeypatch) -> No
     ) is None
 
 
+def test_health_observation_is_persisted_separately_and_restored(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    _, database_engine = _isolated_storage(tmp_path, monkeypatch)
+    db = streaming_storage.SessionLocal()
+    try:
+        db.add(
+            MachineRecord(
+                machine_id="MACHINE_001",
+                data_source="simulated",
+                operating_status="running",
+            )
+        )
+        db.add(
+            StreamingSessionRecord(
+                id="session-health",
+                data_source="simulated",
+                status="running",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    result = {
+        "machine_id": "MACHINE_001",
+        "sequence_number": 7,
+        "prediction_timestamp": "2026-12-22T18:00:00+00:00",
+        "data_source": "simulated",
+        "prediction_status": "unsupported",
+        "failure_prediction": {
+            "status": "unsupported",
+            "probability": None,
+        },
+        "health": {
+            "machine_id": "MACHINE_001",
+            "sequence_number": 7,
+            "observation_timestamp": "2026-12-22T18:00:00+00:00",
+            "data_source": "simulated",
+            "status": "completed",
+            "health_index": 86.5,
+            "raw_health_index": 84.0,
+            "previous_health_index": 90.0,
+            "degradation_rate": 0.7,
+            "degradation_rate_change": 0.1,
+            "degradation_trend": "gradual",
+            "baseline_status": "relative_reference",
+            "method": "relative_sensor_distance",
+            "model_version": "health-v1",
+            "reliability": "relative_estimate",
+            "reason": None,
+            "state": {
+                "baseline": {"temperature_c": {"median": 55.0}},
+                "health_samples": [86.5],
+                "previous_health_index": 86.5,
+                "previous_timestamp": "2026-12-22T18:00:00+00:00",
+            },
+        },
+    }
+
+    health_id = streaming_storage.persist_streaming_result(
+        result,
+        session_id="session-health",
+    )
+    history = streaming_storage.get_streaming_health_history(
+        machine_id="MACHINE_001",
+    )
+    restored_state = streaming_storage.load_latest_health_state("MACHINE_001")
+    api = FastAPI()
+    api.include_router(streaming_storage.router)
+    with TestClient(api) as client:
+        api_history = client.get(
+            "/api/streaming/health-history",
+            params={"machine_id": "MACHINE_001"},
+        )
+
+    db = streaming_storage.SessionLocal()
+    try:
+        record = db.query(MachineHealthRecord).filter_by(id=health_id).one()
+    finally:
+        db.close()
+        database_engine.dispose()
+
+    assert record.health_index == pytest.approx(86.5)
+    assert record.degradation_trend == "gradual"
+    assert history[0]["health_index"] == pytest.approx(86.5)
+    assert history[0]["status"] == "completed"
+    assert "state" not in history[0]
+    assert restored_state["previous_health_index"] == pytest.approx(86.5)
+    assert api_history.status_code == 200
+    assert api_history.json()[0]["health_index"] == pytest.approx(86.5)
+
+
 def test_backup_and_restore_preserve_database_snapshot(tmp_path, monkeypatch) -> None:
     database_path, database_engine = _isolated_storage(tmp_path, monkeypatch)
     connection = sqlite3.connect(database_path)
@@ -198,7 +294,52 @@ def test_machine_registry_returns_asset_metadata(tmp_path, monkeypatch) -> None:
         "machine_type": "L",
         "data_source": "simulated",
         "operating_status": "running",
+        "current_run_started_at": None,
+        "cumulative_runtime_seconds": 0.0,
     }]
+    database_engine.dispose()
+
+
+def test_machine_runtime_accumulates_runs_and_recovers_without_counting_downtime(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    _, database_engine = _isolated_storage(tmp_path, monkeypatch)
+    db = streaming_storage.SessionLocal()
+    try:
+        db.add(
+            MachineRecord(
+                machine_id="MACHINE_001",
+                data_source="simulated",
+                operating_status="stopped",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    start = datetime(2026, 12, 22, 18, 0, tzinfo=timezone.utc)
+    streaming_storage.record_machine_operating_status(
+        "MACHINE_001", "running", start, "simulated"
+    )
+    streaming_storage.record_machine_operating_status(
+        "MACHINE_001", "paused", start + timedelta(seconds=8), "simulated"
+    )
+    paused = streaming_storage.get_machine_runtime_status(["MACHINE_001"])["MACHINE_001"]
+    assert paused["current_run_started_at"] is None
+    assert paused["cumulative_runtime_seconds"] == pytest.approx(8)
+
+    streaming_storage.record_machine_operating_status(
+        "MACHINE_001", "running", start + timedelta(seconds=20), "simulated"
+    )
+    streaming_storage.record_machine_operating_status(
+        "MACHINE_001", "running", start + timedelta(seconds=25), "simulated"
+    )
+    assert streaming_storage.recover_interrupted_machine_runtimes() == 1
+
+    recovered = streaming_storage.get_machine_runtime_status(["MACHINE_001"])["MACHINE_001"]
+    assert recovered["current_run_started_at"] is None
+    assert recovered["cumulative_runtime_seconds"] == pytest.approx(13)
     database_engine.dispose()
 
 

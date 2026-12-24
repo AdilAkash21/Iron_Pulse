@@ -93,6 +93,11 @@ for required_key in ("machine_id", "timestamp", "sequence_number", "data_source"
             "sequence_number, data_source, and readings"
         )
 SENSOR_BUFFER_SECONDS = float(os.environ.get("ML_SENSOR_BUFFER_SECONDS", "900"))
+SENSOR_ROLLING_WINDOW_READINGS = int(
+    os.environ.get("ML_SENSOR_ROLLING_WINDOW_READINGS", "5")
+)
+if SENSOR_ROLLING_WINDOW_READINGS < 1:
+    raise ValueError("ML_SENSOR_ROLLING_WINDOW_READINGS must be positive")
 SENSOR_REQUIRED_WINDOW_SECONDS = float(
     os.environ.get("ML_SENSOR_REQUIRED_WINDOW_SECONDS", "0")
 )

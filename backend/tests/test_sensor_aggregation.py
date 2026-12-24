@@ -43,3 +43,20 @@ def test_minute_summaries_aggregate_valid_readings_and_survive_until_acknowledge
     assert processor.pending_minute_summaries() == []
     processor.flush_minute_summaries()
     assert processor.pending_minute_summaries()[0]["valid_measurements"] == 1
+
+
+def test_machine_specific_optional_sensors_are_aggregated_when_present() -> None:
+    reading = MachineSimulator(
+        "MACHINE_001",
+        "L",
+        seed=80,
+        equipment_type="Pump",
+    ).next_reading()
+    processor = SensorProcessor(("MACHINE_001",))
+    processor.process(reading)
+    processor.flush_minute_summaries()
+
+    summary = processor.pending_minute_summaries()[0]
+    assert summary["sensors"]["flow_rate_m3_h"]["average"] == reading["sensor_values"]["flow_rate_m3_h"]
+    assert summary["sensors"]["pump_head_m"]["average"] == reading["sensor_values"]["pump_head_m"]
+    assert "voltage_v" not in summary["sensors"]

@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import json
 import logging
 import os
 import re
 import shutil
 import zipfile
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -39,12 +41,25 @@ from sklearn.model_selection import train_test_split
 from sklearn.naive_bayes import GaussianNB
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
 from sklearn.svm import LinearSVC
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.inspection import permutation_importance
+from sklearn.model_selection import GroupShuffleSplit
 from ucimlrepo import fetch_ucirepo
 
+from app.ai4i_features import (
+    AI4I_ENGINEERED_FEATURE_SET,
+    AI4I_FEATURE_NAMES,
+    BASELINE_FEATURE_SET,
+    add_ai4i_engineered_features,
+)
+from app.dataset_understanding import (
+    COLUMN_ROLES,
+    build_dataset_profile,
+    normalize_class_value,
+    recommend_dataset_mapping,
+)
 from app.core.config import (
     ARTIFACTS_DIR,
     DEFAULT_DATASET_NAME,
@@ -58,7 +73,13 @@ from app.core.config import (
 from app.database import SessionLocal, init_db
 from app.models import DatasetRecord, ExperimentRecord, PredictionRecord
 from app.rul import build_rul_target, train_rul_regressor
-from app.schemas import RULDatasetPredictionRequest, RULPredictionRequest, RULTrainRequest
+from app.schemas import (
+    DatasetConfigurationRequest,
+    FeatureEngineeringMode,
+    RULDatasetPredictionRequest,
+    RULPredictionRequest,
+    RULTrainRequest,
+)
 
 REQUIRED_COLUMNS = [
     "Type",
@@ -97,7 +118,17 @@ RUL_TARGET_CANDIDATES = (
     "remaining_life_cycles",
     "remaining_useful_life_cycles",
 )
-IDENTIFIER_COLUMNS = {"id", "index", "asset_id", "machine_id", "unit_id", "engine_id", "unit_number"}
+IDENTIFIER_COLUMNS = {
+    "id",
+    "index",
+    "asset_id",
+    "machine_id",
+    "unit_id",
+    "engine_id",
+    "unit_number",
+    "udi",
+    "product_id",
+}
 TIME_COLUMNS = {"timestamp", "timestamp_utc", "datetime", "date", "time", "cycle", "cycle_id", "cycle_index", "operating_cycle", "time_in_cycles"}
 FAILURE_TIME_COLUMNS = {"failure_timestamp", "failure_timestamp_utc", "failure_date", "failure_time"}
 MODEL_VERSION = "2.0"
@@ -433,6 +464,7 @@ def register_dataset_file(
     name: str,
     source: str = "uploaded",
     scan_result: dict[str, Any] | None = None,
+    configuration: dict[str, Any] | None = None,
 ) -> DatasetRecord:
     init_db()
     dataset_path = Path(path)
@@ -470,6 +502,8 @@ def register_dataset_file(
             existing.missing_value_count = metadata["missing_value_count"]
             existing.duplicate_count = metadata["duplicate_count"]
             existing.columns_json = json.dumps(metadata["columns"])
+            if configuration is not None:
+                existing.configuration_json = json.dumps(configuration, allow_nan=False)
             db.commit()
             db.refresh(existing)
             return existing
@@ -492,6 +526,7 @@ def register_dataset_file(
             missing_value_count=metadata["missing_value_count"],
             duplicate_count=metadata["duplicate_count"],
             columns_json=json.dumps(metadata["columns"]),
+            configuration_json=json.dumps(configuration or {}, allow_nan=False),
             fingerprint=fingerprint,
         )
         db.add(record)
@@ -567,7 +602,12 @@ def list_datasets() -> list[dict[str, Any]]:
     init_db()
     db = SessionLocal()
     try:
-        records = db.query(DatasetRecord).order_by(DatasetRecord.created_at.desc()).all()
+        records = (
+            db.query(DatasetRecord)
+            .filter(DatasetRecord.source != "archived")
+            .order_by(DatasetRecord.created_at.desc())
+            .all()
+        )
         source_priority = {"official": 0, "uploaded": 1, "sample": 2, "synthetic": 3}
         records = [record for record in records if Path(record.file_path).is_file()]
         records.sort(key=lambda record: source_priority.get(record.source, 2))
@@ -575,6 +615,7 @@ def list_datasets() -> list[dict[str, Any]]:
             {
                 "id": record.id,
                 "name": record.name,
+                "fingerprint": record.fingerprint,
                 "source": record.source,
                 "row_count": record.row_count,
                 "feature_count": record.feature_count,
@@ -596,6 +637,57 @@ def list_datasets() -> list[dict[str, Any]]:
         db.close()
 
 
+def archive_uploaded_dataset(dataset_id: int) -> dict[str, Any]:
+    init_db()
+    db = SessionLocal()
+    try:
+        record = db.query(DatasetRecord).filter(DatasetRecord.id == dataset_id).first()
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"Dataset {dataset_id} was not found.")
+        if record.source == "archived":
+            return {
+                "dataset_id": record.id,
+                "name": record.name,
+                "archived": True,
+                "history_preserved": True,
+            }
+        if record.source != "uploaded":
+            raise HTTPException(
+                status_code=409,
+                detail="Only uploaded datasets can be permanently removed.",
+            )
+
+        upload_root = UPLOADED_DATA_DIR.resolve()
+        uploaded_path = Path(record.file_path).resolve()
+        if uploaded_path == upload_root or not uploaded_path.is_relative_to(upload_root):
+            raise HTTPException(
+                status_code=409,
+                detail="The dataset file is outside the configured uploads directory and cannot be removed.",
+            )
+        if uploaded_path.exists() and not uploaded_path.is_file():
+            raise HTTPException(
+                status_code=409,
+                detail="The dataset path is not a regular file and cannot be removed.",
+            )
+
+        uploaded_path.unlink(missing_ok=True)
+        record.source = "archived"
+        db.commit()
+        return {
+            "dataset_id": record.id,
+            "name": record.name,
+            "archived": True,
+            "history_preserved": True,
+        }
+    except OSError as error:
+        raise HTTPException(
+            status_code=500,
+            detail="Could not remove the uploaded dataset file.",
+        ) from error
+    finally:
+        db.close()
+
+
 def get_dataset_by_id(dataset_id: int) -> DatasetRecord:
     init_db()
     db = SessionLocal()
@@ -603,11 +695,191 @@ def get_dataset_by_id(dataset_id: int) -> DatasetRecord:
         record = db.query(DatasetRecord).filter(DatasetRecord.id == dataset_id).first()
         if not record:
             raise HTTPException(status_code=404, detail=f"Dataset {dataset_id} was not found.")
+        if record.source == "archived":
+            raise HTTPException(
+                status_code=404,
+                detail=f"Dataset {dataset_id} has been removed; its training history is archived.",
+            )
         if not Path(record.file_path).is_file():
             raise HTTPException(status_code=404, detail=f"Dataset file for {record.name} is no longer available.")
         return record
     finally:
         db.close()
+
+
+def save_dataset_configuration(
+    dataset_id: int,
+    request: DatasetConfigurationRequest,
+) -> None:
+    dataset = get_dataset_by_id(dataset_id)
+    frame = _read_dataset(Path(dataset.file_path), allow_unlabeled=True)
+    column_names = {str(column) for column in frame.columns}
+    unknown_columns = set(request.column_roles) - column_names
+    if unknown_columns:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknown column mapping(s): {sorted(unknown_columns)}",
+        )
+    invalid_roles = {
+        column: role
+        for column, role in request.column_roles.items()
+        if role not in COLUMN_ROLES
+    }
+    if invalid_roles:
+        raise HTTPException(status_code=422, detail=f"Unsupported column roles: {invalid_roles}")
+
+    roles = {
+        column: request.column_roles.get(column, "metadata")
+        for column in column_names
+    }
+    single_roles = {
+        "failure_label",
+        "rul_target",
+        "machine_identifier",
+        "timestamp",
+        "machine_type",
+    }
+    for role in single_roles:
+        assigned = [column for column, item_role in roles.items() if item_role == role]
+        if len(assigned) > 1:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Only one column can be mapped as {role.replace('_', ' ')}.",
+            )
+
+    target_column = next(
+        (column for column, role in roles.items() if role == "failure_label"),
+        None,
+    )
+    positive_class = request.positive_class
+    negative_class = request.negative_class
+    target_mapping: dict[str, str] | None = None
+    classification_ready = False
+    if target_column and positive_class is not None and negative_class is not None:
+        if positive_class == negative_class:
+            raise HTTPException(status_code=422, detail="Positive and negative target classes must differ.")
+        target_values = frame[target_column].map(normalize_class_value)
+        observed = set(target_values.tolist())
+        target_counts = target_values.value_counts()
+        expected_classes = {positive_class, negative_class}
+        feature_columns = [
+            column for column, role in roles.items()
+            if role in {"sensor", "operating_condition"}
+        ]
+        varying_features = [
+            column for column in feature_columns
+            if frame[column].nunique(dropna=True) > 1
+        ]
+        classification_ready = (
+            target_values.notna().all()
+            and observed == expected_classes
+            and int(target_counts.min()) >= 4
+            and bool(varying_features)
+        )
+        target_mapping = {
+            "positive": positive_class,
+            "negative": negative_class,
+        }
+
+    rul_column = next(
+        (column for column, role in roles.items() if role == "rul_target"),
+        None,
+    )
+    asset_column = next(
+        (column for column, role in roles.items() if role == "machine_identifier"),
+        None,
+    )
+    time_column = next(
+        (column for column, role in roles.items() if role == "timestamp"),
+        None,
+    )
+    rul_schema: dict[str, Any] = {}
+    rul_usable = False
+    if rul_column:
+        rul_values = pd.to_numeric(frame[rul_column], errors="coerce")
+        rul_usable = (
+            rul_values.notna().all()
+            and np.isfinite(rul_values.to_numpy(dtype=float)).all()
+            and (rul_values >= 0).all()
+            and rul_values.nunique() > 1
+        )
+        rul_schema = {
+            "asset_column": asset_column,
+            "time_column": time_column,
+            "target_column": rul_column,
+            "failure_time_column": None,
+            "target_unit": request.rul_unit,
+            "target_strategy": "provided_label",
+        }
+
+    configuration = {
+        "column_roles": roles,
+        "target_mapping": target_mapping,
+        "rul_unit": request.rul_unit,
+        "mapping_confirmed": True,
+    }
+    db = SessionLocal()
+    try:
+        record = db.query(DatasetRecord).filter(DatasetRecord.id == dataset_id).first()
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"Dataset {dataset_id} was not found.")
+        record.configuration_json = json.dumps(configuration, allow_nan=False)
+        if rul_column and rul_usable:
+            record.target_column = rul_column
+            record.task_type = "rul_candidate"
+            capabilities = set(json.loads(record.capabilities_json or "[]"))
+            capabilities.add("rul_data_candidate")
+            if target_column:
+                capabilities.add("failure_prediction")
+            record.capabilities_json = json.dumps(sorted(capabilities))
+            record.rul_schema_json = json.dumps(rul_schema)
+            record.validation_status = "validated"
+        elif classification_ready:
+            record.target_column = target_column
+            record.task_type = "classification"
+            capabilities = set(json.loads(record.capabilities_json or "[]"))
+            capabilities.add("failure_prediction")
+            record.capabilities_json = json.dumps(sorted(capabilities))
+            record.validation_status = "validated"
+        elif target_column:
+            record.target_column = target_column
+            record.task_type = "needs_configuration"
+            capabilities = set(json.loads(record.capabilities_json or "[]"))
+            capabilities.discard("failure_prediction")
+            record.capabilities_json = json.dumps(sorted(capabilities))
+            record.validation_status = "requires_review"
+        elif rul_column and rul_usable:
+            record.target_column = rul_column
+            record.task_type = "rul_candidate"
+            capabilities = set(json.loads(record.capabilities_json or "[]"))
+            capabilities.add("rul_data_candidate")
+            record.capabilities_json = json.dumps(sorted(capabilities))
+            record.rul_schema_json = json.dumps(rul_schema)
+            record.validation_status = "validated"
+        else:
+            base_metadata = scan_dataset_file(Path(record.file_path), dataset_name=record.name)
+            record.target_column = base_metadata["target_column"]
+            record.task_type = base_metadata["task_type"]
+            record.capabilities_json = json.dumps(base_metadata["capabilities"])
+            record.rul_schema_json = json.dumps(base_metadata.get("rul_schema") or {})
+            record.validation_status = base_metadata["validation_status"]
+        if rul_column and rul_usable:
+            capabilities = set(json.loads(record.capabilities_json or "[]"))
+            capabilities.add("rul_data_candidate")
+            record.capabilities_json = json.dumps(sorted(capabilities))
+            record.rul_schema_json = json.dumps(rul_schema)
+        db.commit()
+    finally:
+        db.close()
+
+
+def recommend_dataset_configuration(
+    dataset_id: int,
+    task: str,
+) -> dict[str, Any]:
+    dataset = get_dataset_by_id(dataset_id)
+    frame = _read_dataset(Path(dataset.file_path), allow_unlabeled=True)
+    return recommend_dataset_mapping(frame, task)
 
 
 def _is_leakage_prone(record: ExperimentRecord) -> bool:
@@ -714,6 +986,7 @@ def get_overview(dataset_id: int | None = None) -> dict[str, Any]:
     dataset_record = get_dataset_by_id(dataset_summary["id"])
     df = _read_dataset(Path(dataset_record.file_path), allow_unlabeled=True)
     target_column = dataset_record.target_column or detect_target_column(df)
+    configuration = json.loads(dataset_record.configuration_json or "{}")
     latest_experiment = get_latest_experiment(dataset_summary["id"])
     db = SessionLocal()
     try:
@@ -746,11 +1019,10 @@ def get_overview(dataset_id: int | None = None) -> dict[str, Any]:
         "missing_value_count": int(df.isna().sum().sum()),
         "duplicate_record_count": int(df.duplicated().sum()),
         "target_distribution": (
-            df[target_column].value_counts().to_dict()
+            _binary_target_values(df, target_column, configuration).value_counts().to_dict()
             if dataset_record.task_type == "classification"
             and target_column
             and target_column in df.columns
-            and set(pd.to_numeric(df[target_column], errors="coerce").dropna().unique()) <= {0, 1}
             else {}
         ),
         "task_type": dataset_record.task_type or "classification",
@@ -770,13 +1042,24 @@ def get_overview(dataset_id: int | None = None) -> dict[str, Any]:
     }
 
 
-def _feature_frame(df: pd.DataFrame, target_column: str | None = None) -> pd.DataFrame:
+def _feature_frame(
+    df: pd.DataFrame,
+    target_column: str | None = None,
+    configuration: dict[str, Any] | None = None,
+) -> pd.DataFrame:
     target = target_column or detect_target_column(df) or detect_rul_target_column(df)
     excluded = {_normalized_column(column) for column in LEAKAGE_COLUMNS}
     excluded.update(IDENTIFIER_COLUMNS)
     excluded.update(TIME_COLUMNS)
     excluded.update(FAILURE_TIME_COLUMNS)
     excluded.update({"cycle_id", "failure_mode", "failure_type"})
+    column_roles = (configuration or {}).get("column_roles", {})
+    if isinstance(column_roles, dict):
+        excluded.update(
+            _normalized_column(column)
+            for column, role in column_roles.items()
+            if role not in {"sensor", "operating_condition"}
+        )
     if target:
         excluded.add(_normalized_column(target))
     return df.drop(
@@ -785,7 +1068,28 @@ def _feature_frame(df: pd.DataFrame, target_column: str | None = None) -> pd.Dat
     )
 
 
+def _feature_set_frame(
+    frame: pd.DataFrame,
+    target_column: str,
+    feature_set: FeatureEngineeringMode,
+) -> pd.DataFrame:
+    if feature_set == BASELINE_FEATURE_SET:
+        return frame
+    if feature_set != AI4I_ENGINEERED_FEATURE_SET:
+        raise HTTPException(status_code=422, detail=f"Unsupported feature set: {feature_set}")
+    if target_column != TARGET_COLUMN or set(frame.columns) != set(AI4I_FEATURE_NAMES):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "AI4I engineered features require the validated Machine failure target "
+                "and exactly the six AI4I input features."
+            ),
+        )
+    return frame.loc[:, list(AI4I_FEATURE_NAMES)].copy()
+
+
 def _dataset_feature_frame(df: pd.DataFrame, dataset: DatasetRecord) -> pd.DataFrame:
+    configuration = json.loads(dataset.configuration_json or "{}")
     if dataset.task_type == "rul_candidate":
         schema = json.loads(dataset.rul_schema_json or "{}")
         if schema.get("asset_column") and schema.get("time_column"):
@@ -796,7 +1100,39 @@ def _dataset_feature_frame(df: pd.DataFrame, dataset: DatasetRecord) -> pd.DataF
                 schema.get("target_column"),
                 schema.get("failure_time_column"),
             )
-    return _feature_frame(df, dataset.target_column or detect_target_column(df))
+    return _feature_frame(
+        df,
+        dataset.target_column or detect_target_column(df),
+        configuration,
+    )
+
+
+def _binary_target_values(
+    frame: pd.DataFrame,
+    target_column: str,
+    configuration: dict[str, Any] | None = None,
+) -> pd.Series:
+    mapping = (configuration or {}).get("target_mapping")
+    if isinstance(mapping, dict) and mapping.get("positive") is not None and mapping.get("negative") is not None:
+        class_map = {
+            normalize_class_value(mapping["negative"]): 0,
+            normalize_class_value(mapping["positive"]): 1,
+        }
+        encoded = frame[target_column].map(normalize_class_value).map(class_map)
+        if encoded.isna().any():
+            raise HTTPException(
+                status_code=422,
+                detail="The target contains values outside the confirmed positive/negative class mapping.",
+            )
+        return encoded.astype(int)
+
+    numeric = pd.to_numeric(frame[target_column], errors="coerce")
+    if numeric.isna().any() or set(numeric.unique()) != {0, 1}:
+        raise HTTPException(
+            status_code=422,
+            detail="A verified complete binary target mapping is required before training or evaluation.",
+        )
+    return numeric.astype(int)
 
 
 def _resolve_model_path(model_path: str | None) -> Path:
@@ -911,8 +1247,6 @@ def get_preprocessing_summary(dataset_id: int | None = None) -> dict[str, Any]:
         recommendations.append("Impute missing values before model training.")
     if df.duplicated().sum() > 0:
         recommendations.append("Remove duplicate records to avoid leakage.")
-    if "Type" in df.columns:
-        recommendations.append("One-hot encode the Type categorical field.")
     if len(feature_columns) > 10:
         recommendations.append("Review feature importance and drop weak predictors for a leaner model.")
     if target_column is None:
@@ -933,7 +1267,11 @@ def get_preprocessing_summary(dataset_id: int | None = None) -> dict[str, Any]:
         "missing_values": missing_values,
         "duplicate_rows": int(df.duplicated().sum()),
         "target_distribution": (
-            df[target_column].value_counts().to_dict()
+            _binary_target_values(
+                df,
+                target_column,
+                json.loads(dataset.configuration_json or "{}"),
+            ).value_counts().to_dict()
             if dataset.task_type == "classification" and target_column
             else {}
         ),
@@ -941,7 +1279,11 @@ def get_preprocessing_summary(dataset_id: int | None = None) -> dict[str, Any]:
     }
 
 
-def compare_models(dataset_id: int | None = None, algorithms: list[str] | None = None) -> dict[str, Any]:
+def compare_models(
+    dataset_id: int | None = None,
+    algorithms: list[str] | None = None,
+    feature_set: FeatureEngineeringMode = BASELINE_FEATURE_SET,
+) -> dict[str, Any]:
     init_db()
     dataset = get_dataset_by_id(dataset_id) if dataset_id is not None else ensure_default_dataset()
     if dataset.task_type != "classification" or not dataset.target_column:
@@ -951,6 +1293,7 @@ def compare_models(dataset_id: int | None = None, algorithms: list[str] | None =
             "results": [],
             "available": False,
             "reason": "Model comparison requires a labeled binary classification dataset.",
+            "feature_set": feature_set,
         }
     df = _read_dataset(Path(dataset.file_path))
 
@@ -965,16 +1308,20 @@ def compare_models(dataset_id: int | None = None, algorithms: list[str] | None =
         "naive_bayes",
     ]
 
-    feature_frame = _feature_frame(df, dataset.target_column)
-    X = feature_frame
-    y = df[dataset.target_column].astype(int)
+    configuration = json.loads(dataset.configuration_json or "{}")
+    X = _feature_set_frame(
+        _feature_frame(df, dataset.target_column, configuration),
+        dataset.target_column,
+        feature_set,
+    )
+    y = _binary_target_values(df, dataset.target_column, configuration)
     train_indices, validation_indices, _ = _classification_split_indices(y, 42)
     X_train, y_train = X.iloc[train_indices], y.iloc[train_indices]
     X_validation, y_validation = X.iloc[validation_indices], y.iloc[validation_indices]
 
     results: list[dict[str, Any]] = []
     for algorithm in candidate_algorithms:
-        model = _train_pipeline(algorithm, X_train, y_train, 42)
+        model = _train_pipeline(algorithm, X_train, y_train, 42, feature_set)
         probabilities = _positive_class_probability(model, X_validation)
         threshold = _select_decision_threshold(y_validation, probabilities)
         metrics = _classification_metrics(y_validation, probabilities, threshold)
@@ -992,6 +1339,7 @@ def compare_models(dataset_id: int | None = None, algorithms: list[str] | None =
     return {
         "dataset_id": dataset.id,
         "winner": winner.get("algorithm"),
+        "feature_set": feature_set,
         "results": results,
         "selection_metric": "f2_score",
         "validation_rows": int(len(validation_indices)),
@@ -1067,8 +1415,9 @@ def get_explainability(dataset_id: int | None = None, algorithm: str | None = No
         target_column = dataset.target_column or detect_target_column(df)
         if target_column is None:
             raise HTTPException(status_code=422, detail="Feature importance requires a binary target column.")
-        raw_features = _feature_frame(df, target_column).sample(n=min(1000, len(df)), random_state=42)
-        y = df.loc[raw_features.index, target_column].astype(int)
+        configuration = json.loads(dataset.configuration_json or "{}")
+        raw_features = _feature_frame(df, target_column, configuration).sample(n=min(1000, len(df)), random_state=42)
+        y = _binary_target_values(df.loc[raw_features.index], target_column, configuration)
         X = _prepare_model_input(model, raw_features, feature_columns)
         permutation = permutation_importance(
             model, X, y, scoring="f1", n_repeats=3, random_state=42, n_jobs=-1
@@ -1205,7 +1554,13 @@ def build_experiment_report(experiment_id: int) -> dict[str, Any]:
     }
 
 
-def _train_pipeline(model_name: str, X_train: pd.DataFrame, y_train: pd.Series, random_state: int) -> Any:
+def _train_pipeline(
+    model_name: str,
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    random_state: int,
+    feature_set: FeatureEngineeringMode = BASELINE_FEATURE_SET,
+) -> Any:
     calibration_folds = min(3, int(y_train.value_counts().min()))
     if calibration_folds < 2:
         raise HTTPException(status_code=422, detail="Calibrated training requires at least two training examples of each class.")
@@ -1222,8 +1577,13 @@ def _train_pipeline(model_name: str, X_train: pd.DataFrame, y_train: pd.Series, 
     if model_name not in models:
         raise HTTPException(status_code=422, detail=f"Unsupported model: {model_name}")
 
-    numeric_features = X_train.select_dtypes(include=["number"]).columns.tolist()
-    categorical_features = X_train.select_dtypes(exclude=["number"]).columns.tolist()
+    preprocessing_frame = (
+        add_ai4i_engineered_features(X_train)
+        if feature_set == AI4I_ENGINEERED_FEATURE_SET
+        else X_train
+    )
+    numeric_features = preprocessing_frame.select_dtypes(include=["number"]).columns.tolist()
+    categorical_features = preprocessing_frame.select_dtypes(exclude=["number"]).columns.tolist()
     transformers = []
     if numeric_features:
         transformers.append(
@@ -1253,12 +1613,23 @@ def _train_pipeline(model_name: str, X_train: pd.DataFrame, y_train: pd.Series, 
         )
 
     preprocessor = ColumnTransformer(transformers=transformers, remainder="drop")
-    base_pipeline = Pipeline(
+    pipeline_steps = []
+    if feature_set == AI4I_ENGINEERED_FEATURE_SET:
+        pipeline_steps.append(
+            (
+                "ai4i_feature_engineering",
+                FunctionTransformer(add_ai4i_engineered_features, validate=False),
+            )
+        )
+    elif feature_set != BASELINE_FEATURE_SET:
+        raise HTTPException(status_code=422, detail=f"Unsupported feature set: {feature_set}")
+    pipeline_steps.extend(
         [
             ("preprocessor", preprocessor),
             ("model", models[model_name]),
         ]
     )
+    base_pipeline = Pipeline(pipeline_steps)
     model = CalibratedClassifierCV(
         base_pipeline,
         method="sigmoid",
@@ -1303,6 +1674,7 @@ def _rul_feature_frame(
     time_column: str,
     target_column: str | None,
     failure_time_column: str | None,
+    column_roles: dict[str, str] | None = None,
 ) -> pd.DataFrame:
     excluded = IDENTIFIER_COLUMNS | TIME_COLUMNS | FAILURE_TIME_COLUMNS | {
         _normalized_column(column) for column in LEAKAGE_COLUMNS
@@ -1312,16 +1684,36 @@ def _rul_feature_frame(
         for column in (asset_column, time_column, target_column, failure_time_column)
         if column
     )
+    if column_roles:
+        excluded.update(
+            _normalized_column(column)
+            for column, role in column_roles.items()
+            if role not in {"sensor", "operating_condition"}
+        )
     return df.drop(
         columns=[column for column in df.columns if _normalized_column(column) in excluded],
         errors="ignore",
     )
 
 
-def train_rul_model(request: RULTrainRequest) -> dict[str, Any]:
+def train_rul_model(
+    request: RULTrainRequest,
+    *,
+    configuration_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     init_db()
     dataset = get_dataset_by_id(request.dataset_id)
     df = _read_dataset(Path(dataset.file_path), allow_unlabeled=True)
+    if configuration_override is not None:
+        configuration = dict(configuration_override)
+    else:
+        try:
+            configuration = json.loads(dataset.configuration_json or "{}")
+        except json.JSONDecodeError:
+            configuration = {}
+    column_roles = configuration.get("column_roles")
+    if not isinstance(column_roles, dict):
+        column_roles = None
     try:
         saved_rul_schema = json.loads(dataset.rul_schema_json or "{}")
     except json.JSONDecodeError as error:
@@ -1356,6 +1748,7 @@ def train_rul_model(request: RULTrainRequest) -> dict[str, Any]:
         request.time_column,
         request.target_column,
         request.failure_time_column,
+        column_roles,
     )
     if not any(features[column].nunique(dropna=True) > 1 for column in features.columns):
         raise HTTPException(status_code=422, detail="RUL training requires at least one varying sensor feature.")
@@ -1404,10 +1797,11 @@ def train_rul_model(request: RULTrainRequest) -> dict[str, Any]:
         dataset_record = db.query(DatasetRecord).filter(DatasetRecord.id == dataset.id).first()
         if dataset_record is None:
             raise HTTPException(status_code=404, detail=f"Dataset {dataset.id} was not found.")
-        dataset_record.task_type = "rul_candidate"
-        dataset_record.target_column = request.target_column
-        dataset_record.capabilities_json = json.dumps(["rul_data_candidate"])
-        dataset_record.rul_schema_json = json.dumps(schema)
+        if configuration_override is None:
+            dataset_record.task_type = "rul_candidate"
+            dataset_record.target_column = request.target_column
+            dataset_record.capabilities_json = json.dumps(["rul_data_candidate"])
+            dataset_record.rul_schema_json = json.dumps(schema)
         experiment = ExperimentRecord(
             dataset_id=dataset.id,
             algorithm=request.algorithm,
@@ -1436,14 +1830,12 @@ def train_rul_model(request: RULTrainRequest) -> dict[str, Any]:
     finally:
         db.close()
 
-    model_report = build_experiment_report(experiment.id)
     return {
         "dataset_id": dataset.id,
         "experiment_id": experiment.id,
         "algorithm": request.algorithm,
         "task_type": "rul_regression",
         "status": experiment_status,
-        "model_report": model_report,
         "target_column": request.target_column,
         "target_unit": request.target_unit,
         "feature_columns": features.columns.tolist(),
@@ -1613,7 +2005,194 @@ def predict_rul_dataset(request: RULDatasetPredictionRequest) -> dict[str, Any]:
         db.close()
 
 
-def train_model(dataset_id: int | None, algorithm: str, test_size: float, random_state: int) -> dict[str, Any]:
+def predict_rul_dataset_tail(request: RULDatasetPredictionRequest) -> dict[str, Any]:
+    init_db()
+    db = SessionLocal()
+    try:
+        experiment = db.query(ExperimentRecord).filter(ExperimentRecord.id == request.experiment_id).first()
+        if experiment is None:
+            raise HTTPException(status_code=404, detail=f"RUL experiment {request.experiment_id} was not found.")
+        if experiment.task_type != "rul_regression":
+            raise HTTPException(status_code=422, detail="The selected experiment is not an RUL regression model.")
+        if experiment.dataset_id != request.dataset_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Historical tail estimates require the selected model's training dataset.",
+            )
+
+        dataset = db.query(DatasetRecord).filter(DatasetRecord.id == request.dataset_id).first()
+        if dataset is None or not Path(dataset.file_path).is_file():
+            raise HTTPException(status_code=404, detail="The RUL model's training dataset file is no longer available.")
+        if experiment.source_fingerprint and dataset.fingerprint and experiment.source_fingerprint != dataset.fingerprint:
+            raise HTTPException(status_code=409, detail="The training dataset changed after this RUL model was trained.")
+
+        metrics = json.loads(experiment.metrics_json or "{}")
+        if experiment.status != "completed" or not metrics.get("quality_gate_passed"):
+            raise HTTPException(status_code=409, detail="This RUL model did not pass held-out asset validation.")
+
+        preprocessing = json.loads(experiment.preprocessing_json or "{}")
+        rul_schema = preprocessing.get("rul_schema", {})
+        try:
+            configuration = json.loads(dataset.configuration_json or "{}")
+        except json.JSONDecodeError as error:
+            raise HTTPException(status_code=409, detail="Dataset column mapping metadata is invalid.") from error
+        if not isinstance(configuration, dict):
+            raise HTTPException(status_code=409, detail="Dataset column mapping metadata is invalid.")
+        asset_column = rul_schema.get("asset_column")
+        time_column = rul_schema.get("time_column")
+        target_column = rul_schema.get("target_column")
+        failure_time_column = rul_schema.get("failure_time_column")
+        target_unit = rul_schema.get("target_unit", "hours")
+        feature_columns = json.loads(experiment.feature_columns_json or "[]")
+        if not asset_column or not time_column or not feature_columns:
+            raise HTTPException(status_code=409, detail="The RUL model is missing its asset, time, or feature schema.")
+
+        frame = _read_dataset(Path(dataset.file_path), allow_unlabeled=True)
+        required_columns = [asset_column, time_column, *feature_columns]
+        if target_column:
+            required_columns.append(target_column)
+        if failure_time_column:
+            required_columns.append(failure_time_column)
+        missing_columns = [column for column in required_columns if column not in frame.columns]
+        if missing_columns:
+            raise HTTPException(
+                status_code=422,
+                detail=f"The training dataset is missing required RUL columns: {missing_columns}",
+            )
+        if frame.empty or frame[asset_column].isna().any():
+            raise HTTPException(status_code=422, detail="The training dataset must contain complete asset histories.")
+
+        try:
+            target = build_rul_target(
+                frame,
+                asset_column,
+                time_column,
+                target_column,
+                failure_time_column,
+                target_unit,
+                derive_from_run_to_failure=rul_schema.get("target_strategy") == "run_to_failure_endpoints",
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=f"Could not identify valid historical RUL observations: {error}") from error
+
+        features = _rul_feature_frame(
+            frame,
+            asset_column,
+            time_column,
+            target_column,
+            failure_time_column,
+            configuration.get("column_roles"),
+        )
+        if not all(column in features.columns for column in feature_columns):
+            raise HTTPException(status_code=409, detail="The training dataset no longer matches the model's feature schema.")
+
+        parameters = json.loads(experiment.parameters_json or "{}")
+        try:
+            split = GroupShuffleSplit(
+                n_splits=1,
+                test_size=float(parameters.get("test_size", 0.25)),
+                random_state=int(parameters.get("random_state", 42)),
+            )
+            _, test_indices = next(split.split(features, target, frame[asset_column]))
+        except (ValueError, StopIteration) as error:
+            raise HTTPException(status_code=409, detail="Could not reproduce the model's held-out asset split.") from error
+        held_out_assets = set(frame[asset_column].iloc[test_indices].astype(str))
+
+        eligible = target.gt(0) & frame[asset_column].astype(str).isin(held_out_assets)
+        column_roles = configuration.get("column_roles", {})
+        if not isinstance(column_roles, dict):
+            raise HTTPException(status_code=409, detail="Dataset column-role mappings are invalid.")
+        target_mapping = configuration.get("target_mapping", {})
+        failure_column = next(
+            (column for column, role in column_roles.items() if role == "failure_label"),
+            None,
+        )
+        negative_class = target_mapping.get("negative") if isinstance(target_mapping, dict) else None
+        if failure_column and negative_class is not None:
+            if failure_column not in frame.columns:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"The configured failure-label column '{failure_column}' is missing.",
+                )
+            eligible &= frame[failure_column].map(normalize_class_value).eq(
+                normalize_class_value(negative_class)
+            )
+
+        numeric_times = pd.to_numeric(frame[time_column], errors="coerce")
+        if numeric_times.notna().all():
+            order_values = numeric_times
+        else:
+            parsed_times = pd.to_datetime(frame[time_column], errors="coerce", utc=True)
+            if parsed_times.isna().any():
+                raise HTTPException(
+                    status_code=422,
+                    detail="Training dataset time values must be ordered numbers or valid timestamps.",
+                )
+            order_values = parsed_times
+
+        latest_rows = (
+            frame.loc[eligible]
+            .assign(_prediction_order=order_values.loc[eligible])
+            .sort_values("_prediction_order", kind="stable")
+            .groupby(asset_column, sort=False)
+            .tail(1)
+        )
+        if latest_rows.empty:
+            raise HTTPException(
+                status_code=409,
+                detail="No held-out assets have a non-failure observation with positive remaining life.",
+            )
+
+        model_path = _resolve_model_path(experiment.model_path)
+        if not model_path.is_file():
+            raise HTTPException(status_code=409, detail="The trained RUL model artifact is missing. Train the model again.")
+        model = joblib.load(model_path)
+        raw_estimates = np.asarray(model.predict(latest_rows.loc[:, feature_columns]), dtype=float)
+        if len(raw_estimates) != len(latest_rows) or not np.isfinite(raw_estimates).all():
+            raise HTTPException(status_code=500, detail="The RUL model returned invalid historical estimates.")
+
+        predictions = []
+        for (_, row), estimate in zip(latest_rows.iterrows(), raw_estimates):
+            current_time = row[time_column]
+            if isinstance(current_time, np.generic):
+                current_time = current_time.item()
+            if isinstance(current_time, pd.Timestamp):
+                current_time = current_time.isoformat()
+            predictions.append({
+                "asset_id": str(row[asset_column]),
+                "current_time": current_time,
+                "estimate": max(0.0, float(estimate)),
+            })
+        predictions.sort(key=lambda item: (item["estimate"], item["asset_id"]))
+        estimates = [item["estimate"] for item in predictions]
+        return {
+            "experiment_id": experiment.id,
+            "training_dataset_id": dataset.id,
+            "dataset_id": dataset.id,
+            "dataset_name": dataset.name,
+            "algorithm": experiment.algorithm,
+            "unit": target_unit,
+            "prediction_count": len(predictions),
+            "median_estimate": float(np.median(estimates)),
+            "predictions": predictions,
+            "estimate_source": "historical_dataset_tail",
+            "evaluation_scope": "held_out_test_assets",
+            "current_machine_estimate": False,
+            "advisory": True,
+        }
+    finally:
+        db.close()
+
+
+def train_model(
+    dataset_id: int | None,
+    algorithm: str,
+    test_size: float,
+    random_state: int,
+    feature_set: FeatureEngineeringMode = BASELINE_FEATURE_SET,
+    *,
+    configuration_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     init_db()
     dataset = get_dataset_by_id(dataset_id) if dataset_id is not None else ensure_default_dataset()
     if dataset.task_type != "classification" or not dataset.target_column:
@@ -1621,8 +2200,17 @@ def train_model(dataset_id: int | None, algorithm: str, test_size: float, random
     df = _read_dataset(Path(dataset.file_path))
 
     target = dataset.target_column
-    X = _feature_frame(df, target)
-    y = pd.to_numeric(df[target], errors="raise").astype(int)
+    configuration = (
+        dict(configuration_override)
+        if configuration_override is not None
+        else json.loads(dataset.configuration_json or "{}")
+    )
+    X = _feature_set_frame(
+        _feature_frame(df, target, configuration),
+        target,
+        feature_set,
+    )
+    y = _binary_target_values(df, target, configuration)
 
     if not 0.1 <= float(test_size) <= 0.5:
         raise HTTPException(status_code=422, detail="test_size must be between 0.1 and 0.5.")
@@ -1633,7 +2221,7 @@ def train_model(dataset_id: int | None, algorithm: str, test_size: float, random
     X_train, y_train = X.iloc[train_indices], y.iloc[train_indices]
     X_validation, y_validation = X.iloc[validation_indices], y.iloc[validation_indices]
 
-    model = _train_pipeline(algorithm, X_train, y_train, random_state)
+    model = _train_pipeline(algorithm, X_train, y_train, random_state, feature_set)
     validation_probabilities = _positive_class_probability(model, X_validation)
     decision_threshold = _select_decision_threshold(y_validation, validation_probabilities)
     metrics = _classification_metrics(y_validation, validation_probabilities, decision_threshold)
@@ -1655,12 +2243,18 @@ def train_model(dataset_id: int | None, algorithm: str, test_size: float, random
                     "random_state": random_state,
                     "split_strategy": "stratified train/validation/test",
                     "untouched_test_rows": int(len(test_indices)),
+                    "feature_set": feature_set,
                 }
             ),
             preprocessing_json=json.dumps(
                 {
-                    "pipeline": "median/mode imputation, numeric standardization, one-hot encoding",
+                    "pipeline": (
+                        "AI4I derived features, median/mode imputation, numeric standardization, one-hot encoding"
+                        if feature_set == AI4I_ENGINEERED_FEATURE_SET
+                        else "median/mode imputation, numeric standardization, one-hot encoding"
+                    ),
                     "excluded_leakage_columns": sorted(LEAKAGE_COLUMNS),
+                    "feature_set": feature_set,
                 }
             ),
             metrics_json=json.dumps(metrics, allow_nan=False),
@@ -1677,12 +2271,11 @@ def train_model(dataset_id: int | None, algorithm: str, test_size: float, random
     finally:
         db.close()
 
-    model_report = build_experiment_report(experiment.id)
     return {
         "dataset_id": dataset.id,
         "algorithm": algorithm,
+        "feature_set": feature_set,
         "status": "completed",
-        "model_report": model_report,
         "metrics": metrics,
         "experiment_id": experiment.id,
         "feature_columns": X.columns.tolist(),
@@ -1717,8 +2310,13 @@ def evaluate_model(experiment_id: int, dataset_id: int) -> dict[str, Any]:
     df = _read_dataset(Path(dataset.file_path))
     model = joblib.load(_resolve_model_path(model_path))
     target_column = dataset.target_column
-    X = _prepare_model_input(model, _feature_frame(df, target_column), expected_columns)
-    y = pd.to_numeric(df[target_column], errors="raise").astype(int)
+    configuration = json.loads(dataset.configuration_json or "{}")
+    X = _prepare_model_input(
+        model,
+        _feature_frame(df, target_column, configuration),
+        expected_columns,
+    )
+    y = _binary_target_values(df, target_column, configuration)
     evaluation_indices = np.arange(len(df))
     evaluation_split = "external_dataset"
     if dataset.id == training_dataset_id:
@@ -1782,7 +2380,12 @@ def predict_with_latest_model(payload: Any) -> dict[str, Any]:
             )
         except (OSError, pd.errors.ParserError, UnicodeDecodeError) as error:
             raise HTTPException(status_code=422, detail="The active dataset could not be read to validate prediction inputs.") from error
-        numeric_features = set(_feature_frame(sample, dataset.target_column).select_dtypes(include=["number"]).columns)
+        configuration = json.loads(dataset.configuration_json or "{}")
+        numeric_features = set(
+            _feature_frame(sample, dataset.target_column, configuration)
+            .select_dtypes(include=["number"])
+            .columns
+        )
         for column in numeric_features.intersection(row):
             try:
                 row[column] = float(row[column])
@@ -1835,151 +2438,10 @@ def predict_with_latest_model(payload: Any) -> dict[str, Any]:
         db.close()
 
 
-def upload_dataset(file: UploadFile) -> dict[str, Any]:
-    init_db()
-    if not file.filename or not file.filename.lower().endswith((".csv", ".txt", ".zip")):
-        raise HTTPException(status_code=400, detail="Only CSV, TXT, or ZIP files are accepted.")
-
-    ensure_data_dirs()
-    max_upload_bytes = int(os.environ.get("ML_MAX_UPLOAD_BYTES", str(100 * 1024 * 1024)))
-    if file.size is not None and file.size > max_upload_bytes:
-        raise HTTPException(
-            status_code=413,
-            detail=f"Uploaded CSV exceeds the configured limit of {max_upload_bytes} bytes.",
-        )
-    if not file.file.read(1):
-        raise HTTPException(status_code=422, detail="The uploaded CSV is empty.")
-    file.file.seek(0)
-    temp_path = RAW_DATA_DIR / f"upload_{uuid4().hex}.tmp"
-    original_name = Path(file.filename.replace("\\", "/")).name
-    if original_name.lower().endswith(".zip"):
-        archive_dir = RAW_DATA_DIR / f"archive_{uuid4().hex}"
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            with temp_path.open("wb") as output:
-                shutil.copyfileobj(file.file, output, length=1024 * 1024)
-            datasets: list[dict[str, Any]] = []
-            errors: list[dict[str, str]] = []
-            dest: Path | None = None
-            with zipfile.ZipFile(temp_path) as archive:
-                entries = [
-                    entry for entry in archive.infolist()
-                    if not entry.is_dir()
-                    and not entry.filename.replace("\\", "/").startswith("/")
-                    and ".." not in Path(entry.filename.replace("\\", "/")).parts
-                ]
-                if len(entries) > 500:
-                    raise HTTPException(status_code=422, detail="ZIP contains more than 500 files.")
-                extracted_size = sum(entry.file_size for entry in entries)
-                if extracted_size > max_upload_bytes:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"Extracted ZIP contents exceed the configured limit of {max_upload_bytes} bytes.",
-                    )
-                for entry in entries:
-                    member_name = Path(entry.filename.replace("\\", "/")).name
-                    if not member_name.lower().endswith((".csv", ".txt")):
-                        continue
-                    member_path = archive_dir / f"{uuid4().hex}_{member_name}"
-                    with archive.open(entry) as source, member_path.open("wb") as output:
-                        shutil.copyfileobj(source, output, length=1024 * 1024)
-                    try:
-                        scan_result = scan_dataset_file(member_path, dataset_name=member_name)
-                        stem = Path(member_name).stem
-                        suffix = Path(member_name).suffix or ".csv"
-                        counter = 0
-                        while True:
-                            candidate_name = member_name if counter == 0 else f"{stem} ({counter}){suffix}"
-                            candidate = UPLOADED_DATA_DIR / candidate_name
-                            try:
-                                with candidate.open("xb"):
-                                    pass
-                                dest = candidate
-                                break
-                            except FileExistsError:
-                                counter += 1
-                        shutil.copyfile(member_path, dest)
-                        dataset = register_dataset_file(
-                            dest,
-                            member_name,
-                            source="uploaded",
-                            scan_result=scan_result,
-                        )
-                        datasets.append({
-                            "id": dataset.id,
-                            "name": dataset.name,
-                            "source": dataset.source,
-                            "row_count": dataset.row_count,
-                            "feature_count": dataset.feature_count,
-                            "target_column": dataset.target_column,
-                            "file_size_bytes": dest.stat().st_size,
-                            "task_type": dataset.task_type,
-                            "capabilities": json.loads(dataset.capabilities_json or "[]"),
-                            "validation_status": dataset.validation_status,
-                            "missing_value_count": dataset.missing_value_count,
-                            "duplicate_count": dataset.duplicate_count,
-                            "split_role": dataset.split_role,
-                            "fingerprint": dataset.fingerprint,
-                            "validation_notes": scan_result["notes"],
-                            "target_distribution": scan_result["target_distribution"],
-                        })
-                    except HTTPException as error:
-                        if dest is not None:
-                            dest.unlink(missing_ok=True)
-                        errors.append({"name": member_name, "message": str(error.detail)})
-                    except (OSError, zipfile.BadZipFile) as error:
-                        errors.append({"name": member_name, "message": str(error)})
-                    finally:
-                        member_path.unlink(missing_ok=True)
-                        dest = None
-            if not datasets:
-                detail = "No valid CSV or TXT datasets were found in the ZIP."
-                if errors:
-                    detail = f"{detail} " + "; ".join(
-                        f"{item['name']}: {item['message']}" for item in errors[:5]
-                    )
-                raise HTTPException(status_code=422, detail=detail)
-            return {
-                "archive": True,
-                "name": original_name,
-                "accepted_count": len(datasets),
-                "datasets": datasets,
-                "rejected": errors,
-            }
-        except zipfile.BadZipFile as error:
-            raise HTTPException(status_code=422, detail="The uploaded ZIP file is invalid or corrupted.") from error
-        finally:
-            temp_path.unlink(missing_ok=True)
-            shutil.rmtree(archive_dir, ignore_errors=True)
-
-    dest: Path | None = None
-    try:
-        with temp_path.open("wb") as output:
-            shutil.copyfileobj(file.file, output, length=1024 * 1024)
-        scan_result = scan_dataset_file(temp_path, dataset_name=original_name)
-
-        stem = Path(original_name).stem
-        suffix = Path(original_name).suffix or ".csv"
-        counter = 0
-        while True:
-            candidate_name = original_name if counter == 0 else f"{stem} ({counter}){suffix}"
-            candidate = UPLOADED_DATA_DIR / candidate_name
-            try:
-                with candidate.open("xb"):
-                    pass
-                dest = candidate
-                break
-            except FileExistsError:
-                counter += 1
-
-        shutil.copyfile(temp_path, dest)
-        dataset = register_dataset_file(dest, original_name, source="uploaded", scan_result=scan_result)
-    except Exception:
-        if dest is not None:
-            dest.unlink(missing_ok=True)
-        raise
-    finally:
-        temp_path.unlink(missing_ok=True)
+def _uploaded_dataset_payload(
+    dataset: DatasetRecord,
+    scan_result: dict[str, Any],
+) -> dict[str, Any]:
     return {
         "id": dataset.id,
         "name": dataset.name,
@@ -1987,7 +2449,7 @@ def upload_dataset(file: UploadFile) -> dict[str, Any]:
         "row_count": dataset.row_count,
         "feature_count": dataset.feature_count,
         "target_column": dataset.target_column,
-        "file_size_bytes": dest.stat().st_size,
+        "file_size_bytes": dataset.file_size_bytes,
         "task_type": dataset.task_type,
         "capabilities": json.loads(dataset.capabilities_json or "[]"),
         "validation_status": dataset.validation_status,
@@ -1998,3 +2460,176 @@ def upload_dataset(file: UploadFile) -> dict[str, Any]:
         "validation_notes": scan_result["notes"],
         "target_distribution": scan_result["target_distribution"],
     }
+
+
+def _unique_uploaded_path(directory: Path, base_name: str, suffix: str) -> Path:
+    stem = Path(base_name).stem
+    counter = 0
+    while True:
+        name = f"{stem}{suffix}" if counter == 0 else f"{stem} ({counter}){suffix}"
+        candidate = directory / name
+        try:
+            with candidate.open("xb"):
+                pass
+            return candidate
+        except FileExistsError:
+            counter += 1
+
+
+def _upload_zip_datasets(file: UploadFile, max_upload_bytes: int) -> dict[str, Any]:
+    try:
+        file.file.seek(0)
+        with zipfile.ZipFile(file.file) as archive:
+            entries = archive.infolist()
+            if len(entries) > 500:
+                raise HTTPException(
+                    status_code=413,
+                    detail="ZIP archives may contain no more than 500 entries.",
+                )
+            supported_entries = [
+                entry
+                for entry in entries
+                if not entry.is_dir()
+                and Path(entry.filename.replace("\\", "/")).suffix.lower() in {".csv", ".txt"}
+            ]
+            if not supported_entries:
+                raise HTTPException(
+                    status_code=422,
+                    detail="ZIP archives must contain at least one CSV or TXT dataset.",
+                )
+
+            declared_size = sum(entry.file_size for entry in supported_entries)
+            if declared_size > max_upload_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail="The uncompressed ZIP contents exceed the configured upload limit.",
+                )
+
+            datasets: list[dict[str, Any]] = []
+            rejected_files: list[dict[str, str]] = []
+            actual_size = 0
+            for entry in supported_entries:
+                filename = Path(entry.filename.replace("\\", "/")).name
+                try:
+                    chunks: list[bytes] = []
+                    member_size = 0
+                    with archive.open(entry) as member:
+                        while True:
+                            remaining = max_upload_bytes - actual_size - member_size
+                            chunk = member.read(min(1024 * 1024, max(1, remaining + 1)))
+                            if not chunk:
+                                break
+                            member_size += len(chunk)
+                            if actual_size + member_size > max_upload_bytes:
+                                raise HTTPException(
+                                    status_code=413,
+                                    detail="The uncompressed ZIP contents exceed the configured upload limit.",
+                                )
+                            chunks.append(chunk)
+                    content = b"".join(chunks)
+                except HTTPException:
+                    raise
+                except (EOFError, NotImplementedError, OSError, RuntimeError, zipfile.BadZipFile, zlib.error):
+                    rejected_files.append({
+                        "filename": filename,
+                        "detail": "The ZIP entry is corrupted, encrypted, or uses an unsupported compression method.",
+                    })
+                    continue
+
+                actual_size += len(content)
+                if actual_size > max_upload_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="The uncompressed ZIP contents exceed the configured upload limit.",
+                    )
+
+                member_file = UploadFile(
+                    file=io.BytesIO(content),
+                    size=len(content),
+                    filename=filename,
+                )
+                try:
+                    datasets.append(upload_dataset(member_file))
+                except HTTPException as error:
+                    rejected_files.append({
+                        "filename": filename,
+                        "detail": str(error.detail),
+                    })
+                finally:
+                    member_file.file.close()
+
+            return {"datasets": datasets, "rejected_files": rejected_files}
+    except HTTPException:
+        raise
+    except zipfile.BadZipFile as error:
+        raise HTTPException(
+            status_code=400,
+            detail="The uploaded ZIP archive is invalid or corrupted.",
+        ) from error
+    except OSError as error:
+        raise HTTPException(
+            status_code=400,
+            detail="Could not read the uploaded ZIP archive.",
+        ) from error
+
+
+def upload_dataset(file: UploadFile) -> dict[str, Any]:
+    init_db()
+    supported_suffixes = (".csv", ".txt")
+    if not file.filename:
+        raise HTTPException(
+            status_code=400,
+            detail="Supported uploads are CSV, TXT, and ZIP.",
+        )
+
+    ensure_data_dirs()
+    max_upload_bytes = int(os.environ.get("ML_MAX_UPLOAD_BYTES", str(100 * 1024 * 1024)))
+    if file.size is not None and file.size > max_upload_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Uploaded file exceeds the configured limit of {max_upload_bytes} bytes.",
+        )
+    if file.filename.lower().endswith(".zip"):
+        if file.size is None:
+            file.file.seek(0, os.SEEK_END)
+            archive_size = file.file.tell()
+            file.file.seek(0)
+            if archive_size > max_upload_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Uploaded file exceeds the configured limit of {max_upload_bytes} bytes.",
+                )
+        return _upload_zip_datasets(file, max_upload_bytes)
+    if not file.filename.lower().endswith(supported_suffixes):
+        raise HTTPException(
+            status_code=400,
+            detail="Supported uploads are CSV, TXT, and ZIP.",
+        )
+    if not file.file.read(1):
+        raise HTTPException(status_code=422, detail="The uploaded file is empty.")
+    file.file.seek(0)
+    temp_path = RAW_DATA_DIR / f"upload_{uuid4().hex}.tmp"
+    original_name = Path(file.filename.replace("\\", "/")).name
+    dest: Path | None = None
+    try:
+        with temp_path.open("wb") as output:
+            shutil.copyfileobj(file.file, output, length=1024 * 1024)
+        if temp_path.stat().st_size > max_upload_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded file exceeds the configured limit of {max_upload_bytes} bytes.",
+            )
+        scan_result = scan_dataset_file(temp_path, dataset_name=original_name)
+
+        suffix = Path(original_name).suffix or ".csv"
+        dest = _unique_uploaded_path(UPLOADED_DATA_DIR, original_name, suffix)
+
+        shutil.copyfile(temp_path, dest)
+        dataset = register_dataset_file(dest, original_name, source="uploaded", scan_result=scan_result)
+    except Exception:
+        if dest is not None:
+            dest.unlink(missing_ok=True)
+        raise
+    finally:
+        temp_path.unlink(missing_ok=True)
+    return _uploaded_dataset_payload(dataset, scan_result)

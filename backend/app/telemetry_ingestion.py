@@ -150,11 +150,13 @@ class TelemetryIngestionService:
         processor: Callable[[TelemetryMessage], object] | None = None,
         telemetry_publisher: Callable[[dict], Awaitable[None]] | None = None,
         telemetry_observer: Callable[[TelemetryMessage], Awaitable[None]] | None = None,
+        machine_status_observer: Callable[[str, str, datetime, str], None] | None = None,
     ) -> None:
         self._is_registered_machine = is_registered_machine
         self._processor = processor
         self._telemetry_publisher = telemetry_publisher
         self._telemetry_observer = telemetry_observer
+        self._machine_status_observer = machine_status_observer
         self._last_sequence: dict[str, int] = {}
         self._last_timestamp: dict[str, datetime] = {}
         self._seen_sequences: dict[str, set[int]] = {}
@@ -272,6 +274,14 @@ class TelemetryIngestionService:
                     self._last_rejection = str(error)
                     logger.error("Telemetry processing rejected message: %s", error)
                     return self._result(message, accepted=False, disposition="backpressure")
+
+            if self._machine_status_observer is not None and message.operating_status is not None:
+                self._machine_status_observer(
+                    message.machine_id,
+                    message.operating_status,
+                    message.timestamp,
+                    message.data_source,
+                )
 
             self._last_sequence[message.machine_id] = message.sequence_number
             self._last_timestamp[message.machine_id] = message.timestamp

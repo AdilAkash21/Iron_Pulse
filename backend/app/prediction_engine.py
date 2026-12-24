@@ -3,7 +3,7 @@ import json
 import logging
 import math
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -13,6 +13,7 @@ import pandas as pd
 from fastapi import APIRouter, HTTPException, Request
 
 from app.database import SessionLocal
+from app.failure_forecasting import load_live_forecast_candidates
 from app.models import DatasetRecord, ExperimentRecord
 from app.services import (
     MODEL_VERSION,
@@ -38,6 +39,21 @@ class ModelCandidate:
     decision_threshold: float
 
 
+@dataclass(frozen=True)
+class FutureForecastCandidate:
+    experiment_id: int
+    dataset_id: int
+    algorithm: str
+    model_version: str
+    feature_columns: tuple[str, ...]
+    model_path: Path
+    horizon: float
+    horizon_unit: str
+    risk_thresholds: dict[str, float]
+    feature_units: dict[str, str] = field(default_factory=dict)
+    demo_only: bool = False
+
+
 class DatabaseModelCatalog:
     def find_compatible(self) -> tuple[ModelCandidate | None, str]:
         db = SessionLocal()
@@ -46,7 +62,10 @@ class DatabaseModelCatalog:
             experiments = (
                 db.query(ExperimentRecord)
                 .join(DatasetRecord, ExperimentRecord.dataset_id == DatasetRecord.id)
-                .filter(ExperimentRecord.task_type == "classification")
+                .filter(
+                    DatasetRecord.source != "archived",
+                    ExperimentRecord.task_type == "classification",
+                )
                 .order_by(ExperimentRecord.created_at.desc(), ExperimentRecord.id.desc())
                 .all()
             )
@@ -117,14 +136,19 @@ class StreamingPredictionEngine:
     def __init__(
         self,
         candidate_loader: Callable[[], tuple[ModelCandidate | None, str]] | None = None,
+        forecast_candidate_loader: Callable[[], tuple[list[dict[str, Any]], str]] | None = None,
     ) -> None:
         catalog = DatabaseModelCatalog()
         self._candidate_loader = candidate_loader or catalog.find_compatible
+        self._forecast_candidate_loader = forecast_candidate_loader or load_live_forecast_candidates
         self._lock = threading.RLock()
         self._candidate: ModelCandidate | None = None
         self._model: Any | None = None
+        self._forecast_models: list[tuple[FutureForecastCandidate, Any]] = []
         self._failure_status = "unsupported"
         self._failure_reason = "Prediction model has not been checked."
+        self._forecast_status = "unsupported"
+        self._forecast_reason = "No validated future failure forecast model is available."
         self._latest_predictions: dict[str, dict] = {}
 
     async def refresh(self) -> None:
@@ -139,6 +163,16 @@ class StreamingPredictionEngine:
                 self._failure_reason = (
                     f"Model catalog check failed: {type(error).__name__}."
                 )
+        try:
+            await asyncio.to_thread(self._refresh_future_sync)
+        except Exception as error:
+            logger.exception("Could not load future failure forecast models")
+            with self._lock:
+                self._forecast_models = []
+                self._forecast_status = "unavailable"
+                self._forecast_reason = (
+                    f"Future forecast model catalog check failed: {type(error).__name__}."
+                )
 
     def status(self) -> dict:
         with self._lock:
@@ -152,6 +186,22 @@ class StreamingPredictionEngine:
                     "model_version": candidate.model_version if candidate else None,
                     "feature_columns": list(candidate.feature_columns) if candidate else [],
                 },
+                "future_failure_forecast": {
+                    "available": bool(self._forecast_models),
+                    "status": self._forecast_status,
+                    "reason": None if self._forecast_models else self._forecast_reason,
+                    "supported_horizons": [
+                        {
+                            "horizon": item.horizon,
+                            "unit": item.horizon_unit,
+                            "experiment_id": item.experiment_id,
+                            "dataset_id": item.dataset_id,
+                            "algorithm": item.algorithm,
+                            "demo_only": item.demo_only,
+                        }
+                        for item, _ in self._forecast_models
+                    ],
+                },
                 "anomaly_detection": {
                     "available": False,
                     "status": "unsupported",
@@ -161,9 +211,12 @@ class StreamingPredictionEngine:
                     ),
                 },
                 "forecasting": {
-                    "available": False,
-                    "status": "unsupported",
-                    "reason": "No validated streaming forecasting model is available.",
+                    "available": True,
+                    "status": "available",
+                    "reason": (
+                        "Per-sensor linear-trend forecasts require at least 10 recent "
+                        "readings and must outperform a chronological persistence baseline."
+                    ),
                 },
                 "rul": {
                     "available": False,
@@ -181,6 +234,7 @@ class StreamingPredictionEngine:
             model = self._model
             failure_status = self._failure_status
             failure_reason = self._failure_reason
+            forecast_models = list(self._forecast_models)
         if candidate is None or model is None:
             result = self._unsupported_result(message, failure_status, failure_reason)
         else:
@@ -190,6 +244,14 @@ class StreamingPredictionEngine:
                 candidate,
                 model,
             )
+        future_forecasts = await asyncio.to_thread(
+            self._predict_future_sync,
+            message,
+            forecast_models,
+        )
+        result["future_failure_forecasts"] = future_forecasts
+        if any(item["status"] == "completed" for item in future_forecasts):
+            result["prediction_status"] = "completed"
         with self._lock:
             self._latest_predictions[message.machine_id] = result
         return result
@@ -269,6 +331,176 @@ class StreamingPredictionEngine:
             self._failure_status = "available"
             self._failure_reason = ""
 
+    def _refresh_future_sync(self) -> None:
+        candidates, reason = self._forecast_candidate_loader()
+        loaded: list[tuple[FutureForecastCandidate, Any]] = []
+        invalid_reasons = []
+        for raw_candidate in candidates:
+            try:
+                candidate = FutureForecastCandidate(
+                    experiment_id=int(raw_candidate["experiment_id"]),
+                    dataset_id=int(raw_candidate["dataset_id"]),
+                    algorithm=str(raw_candidate["algorithm"]),
+                    model_version=str(raw_candidate["model_version"]),
+                    feature_columns=tuple(raw_candidate["feature_columns"]),
+                    model_path=Path(raw_candidate["model_path"]),
+                    horizon=float(raw_candidate["horizon"]),
+                    horizon_unit=str(raw_candidate["horizon_unit"]),
+                    risk_thresholds={
+                        key: float(raw_candidate["risk_thresholds"][key])
+                        for key in ("low_max", "moderate_max", "elevated_max", "high_max")
+                    },
+                    feature_units={
+                        str(key): str(value)
+                        for key, value in raw_candidate.get("feature_units", {}).items()
+                        if value is not None
+                    },
+                    demo_only=bool(raw_candidate.get("demo_only", False)),
+                )
+            except (KeyError, TypeError, ValueError):
+                invalid_reasons.append("a future forecast model has invalid metadata")
+                continue
+            boundaries = tuple(candidate.risk_thresholds.values())
+            if (
+                not candidate.feature_columns
+                or not math.isfinite(candidate.horizon)
+                or candidate.horizon <= 0
+                or any(not math.isfinite(value) or not 0 <= value <= 1 for value in boundaries)
+                or any(left >= right for left, right in zip(boundaries, boundaries[1:]))
+            ):
+                invalid_reasons.append("a future forecast model has invalid configuration")
+                continue
+            if not candidate.model_path.is_file():
+                invalid_reasons.append("a validated future forecast model artifact is missing")
+                continue
+            try:
+                model = joblib.load(candidate.model_path)
+            except (OSError, ValueError, EOFError) as error:
+                invalid_reasons.append(
+                    f"a future forecast model artifact could not be loaded ({type(error).__name__})"
+                )
+                continue
+            if not callable(getattr(model, "predict_proba", None)) or 1 not in getattr(model, "classes_", ()):
+                invalid_reasons.append("a future forecast model lacks calibrated failure probabilities")
+                continue
+            loaded.append((candidate, model))
+
+        with self._lock:
+            self._forecast_models = loaded
+            self._forecast_status = "available" if loaded else "unsupported"
+            self._forecast_reason = "" if loaded else (
+                "; ".join(invalid_reasons[:3]) if invalid_reasons else reason
+            )
+
+    @staticmethod
+    def _predict_future_sync(
+        message: TelemetryMessage,
+        forecast_models: list[tuple[FutureForecastCandidate, Any]],
+    ) -> list[dict]:
+        forecasts = []
+        for candidate, model in forecast_models:
+            metadata = {
+                "experiment_id": candidate.experiment_id,
+                "dataset_id": candidate.dataset_id,
+                "algorithm": candidate.algorithm,
+                "model_version": candidate.model_version,
+                "horizon": candidate.horizon,
+                "horizon_unit": candidate.horizon_unit,
+                "demo_only": candidate.demo_only,
+            }
+            missing = [
+                feature
+                for feature in candidate.feature_columns
+                if feature not in message.model_features
+            ]
+            if missing:
+                forecasts.append({
+                    **metadata,
+                    "status": "unsupported",
+                    "probability": None,
+                    "risk_category": None,
+                    "reason": f"Telemetry is missing required model features: {missing}.",
+                })
+                continue
+            mismatched_units = {
+                feature: expected_unit
+                for feature, expected_unit in candidate.feature_units.items()
+                if message.units.get(feature) != expected_unit
+            }
+            if mismatched_units:
+                forecasts.append({
+                    **metadata,
+                    "status": "unsupported",
+                    "probability": None,
+                    "risk_category": None,
+                    "reason": (
+                        "Telemetry units do not match the trained feature units: "
+                        f"{mismatched_units}. No conversion is inferred."
+                    ),
+                })
+                continue
+            frame = pd.DataFrame(
+                [
+                    {
+                        feature: message.model_features[feature]
+                        for feature in candidate.feature_columns
+                    }
+                ],
+                columns=list(candidate.feature_columns),
+            )
+            try:
+                prepared = _prepare_model_input(model, frame, list(candidate.feature_columns))
+                probabilities = _positive_class_probability(model, prepared)
+            except (TypeError, ValueError) as error:
+                forecasts.append({
+                    **metadata,
+                    "status": "error",
+                    "probability": None,
+                    "risk_category": None,
+                    "reason": f"Forecast model input validation failed: {type(error).__name__}.",
+                })
+                continue
+            if len(probabilities) != 1 or not np.isfinite(probabilities).all():
+                forecasts.append({
+                    **metadata,
+                    "status": "error",
+                    "probability": None,
+                    "risk_category": None,
+                    "reason": "The trained model returned a missing or non-finite probability.",
+                })
+                continue
+            probability = float(probabilities[0])
+            if not 0 <= probability <= 1:
+                forecasts.append({
+                    **metadata,
+                    "status": "error",
+                    "probability": None,
+                    "risk_category": None,
+                    "reason": "The trained model returned a probability outside [0, 1].",
+                })
+                continue
+            thresholds = candidate.risk_thresholds
+            risk_category = (
+                "low"
+                if probability <= thresholds["low_max"]
+                else "moderate"
+                if probability <= thresholds["moderate_max"]
+                else "elevated"
+                if probability <= thresholds["elevated_max"]
+                else "high"
+                if probability <= thresholds["high_max"]
+                else "critical"
+            )
+            forecasts.append({
+                **metadata,
+                "status": "completed",
+                "probability": probability,
+                "risk_category": risk_category,
+                "prediction_timestamp": pd.Timestamp.now(tz="UTC").isoformat(),
+                "advisory": True,
+            })
+        return forecasts
+
     @staticmethod
     def _predict_sync(
         message: TelemetryMessage,
@@ -328,9 +560,14 @@ class StreamingPredictionEngine:
                 "reason": "No compatible persisted live anomaly model is available.",
             },
             "forecasting": {
-                "status": "unsupported",
+                "available": True,
+                "status": "warming_up",
                 "forecast": None,
-                "reason": "No validated streaming forecasting model is available.",
+                "sensor_forecasts": {},
+                "reason": (
+                    "Recent sensor history is required before streaming forecasts "
+                    "can be evaluated."
+                ),
             },
             "rul": {
                 "status": "unsupported",
@@ -340,6 +577,7 @@ class StreamingPredictionEngine:
                     "RUL requires compatible run-to-failure model data and asset history."
                 ),
             },
+            "future_failure_forecasts": [],
         }
 
     def _unsupported_result(
@@ -371,13 +609,20 @@ class StreamingPredictionEngine:
             },
             "forecasting": {
                 **capability_status["forecasting"],
+                "status": "warming_up",
                 "forecast": None,
+                "sensor_forecasts": {},
+                "reason": (
+                    "Recent sensor history is required before streaming forecasts "
+                    "can be evaluated."
+                ),
             },
             "rul": {
                 **capability_status["rul"],
                 "estimate": None,
                 "unit": None,
             },
+            "future_failure_forecasts": [],
         }
 
 

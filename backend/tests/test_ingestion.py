@@ -94,6 +94,33 @@ def test_ingestion_deduplicates_and_reports_sequence_gaps_per_machine() -> None:
     asyncio.run(exercise())
 
 
+def test_machine_status_observer_runs_only_for_accepted_telemetry() -> None:
+    async def exercise() -> None:
+        simulator = SimulatorManager(seed=5)
+        observed = []
+        ingestion = TelemetryIngestionService(
+            simulator.has_machine,
+            machine_status_observer=lambda machine_id, status, timestamp, source: observed.append(
+                (machine_id, status, timestamp, source)
+            ),
+        )
+        reading = MachineSimulator("MACHINE_001", "L", seed=7).next_reading()
+
+        accepted = await ingestion.ingest(reading, transport="mqtt")
+        duplicate = await ingestion.ingest(reading, transport="mqtt")
+
+        assert accepted["accepted"] is True
+        assert duplicate["disposition"] == "duplicate"
+        assert observed == [(
+            "MACHINE_001",
+            "running",
+            TelemetryMessage.model_validate(reading).timestamp,
+            "simulated",
+        )]
+
+    asyncio.run(exercise())
+
+
 def test_ingestion_rejects_unregistered_and_cross_machine_messages() -> None:
     async def exercise() -> None:
         simulator = SimulatorManager()

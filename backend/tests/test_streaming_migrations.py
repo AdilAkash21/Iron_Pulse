@@ -48,6 +48,7 @@ def test_streaming_schema_is_additive_and_preserves_existing_dataset_rows(
         "machines",
         "streaming_sessions",
         "streaming_predictions",
+        "machine_health",
         "sensor_summaries",
         "machine_alerts",
         "diagnostic_readings",
@@ -62,6 +63,9 @@ def test_streaming_schema_is_additive_and_preserves_existing_dataset_rows(
     assert expected_tables.issubset(set(inspector.get_table_names()))
     assert saved == (41, "legacy", "legacy.csv", 17, 4)
     assert "task_type" in {
+        column["name"] for column in inspector.get_columns("datasets")
+    }
+    assert "configuration_json" in {
         column["name"] for column in inspector.get_columns("datasets")
     }
     machine_columns = {

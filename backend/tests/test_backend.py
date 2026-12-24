@@ -1,7 +1,6 @@
 import io
 import json
 import sys
-import zipfile
 from pathlib import Path
 from uuid import uuid4
 
@@ -104,18 +103,9 @@ def test_training_endpoint_runs(client, artifact_cleanup) -> None:
     assert response.status_code == 200
     body = response.json()
     artifact_cleanup[0].append(body["experiment_id"])
-    model_report = body["model_report"]
-    artifact_cleanup[1].append(Path(model_report["report_path"]).name)
     assert body["status"] == "completed"
+    assert body["feature_set"] == "baseline"
     assert "metrics" in body
-    report_file = REPORTS_DIR / Path(model_report["report_path"]).name
-    assert report_file.is_file()
-    report_content = json.loads(report_file.read_text(encoding="utf-8"))
-    assert report_content["model"]["experiment_id"] == body["experiment_id"]
-    assert report_content["model"]["task_type"] == "classification"
-    regenerated_report = client.post(f"/api/experiments/{body['experiment_id']}/report")
-    assert regenerated_report.status_code == 200
-    assert regenerated_report.json()["report_path"] == model_report["report_path"]
     assert "TWF" not in body["feature_columns"]
     assert "Machine failure" not in body["feature_columns"]
 
@@ -159,6 +149,62 @@ def test_training_endpoint_runs(client, artifact_cleanup) -> None:
     assert mismatch.status_code == 409
 
 
+def test_ai4i_engineered_training_persists_mode_and_supports_inference(client, artifact_cleanup) -> None:
+    dataset = next(
+        item for item in client.get("/api/datasets").json()
+        if item["source"] == "official"
+    )
+    response = client.post(
+        "/api/train",
+        json={
+            "dataset_id": dataset["id"],
+            "algorithm": "decision_tree",
+            "feature_set": "ai4i_engineered_v1",
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    artifact_cleanup[0].append(body["experiment_id"])
+    assert body["feature_set"] == "ai4i_engineered_v1"
+    assert body["feature_columns"] == [
+        "Type",
+        "Air temperature",
+        "Process temperature",
+        "Rotational speed",
+        "Torque",
+        "Tool wear",
+    ]
+
+    experiment = next(
+        item for item in client.get("/api/experiments").json()
+        if item["id"] == body["experiment_id"]
+    )
+    assert experiment["parameters"]["feature_set"] == "ai4i_engineered_v1"
+
+    prediction = client.post(
+        "/api/predict",
+        json={
+            "Type": "M",
+            "Air temperature": 300,
+            "Process temperature": 310,
+            "Rotational speed": 1500,
+            "Torque": 40,
+            "Tool wear": 150,
+            "dataset_id": dataset["id"],
+            "experiment_id": body["experiment_id"],
+        },
+    )
+    assert prediction.status_code == 200, prediction.text
+    assert 0 <= prediction.json()["failure_probability"] <= 1
+
+    evaluation = client.post(
+        "/api/evaluate",
+        params={"experiment_id": body["experiment_id"], "dataset_id": dataset["id"]},
+    )
+    assert evaluation.status_code == 200, evaluation.text
+    assert evaluation.json()["evaluation_split"] == "held_out_test"
+
+
 def test_rul_status_is_fail_closed(client) -> None:
     response = client.get("/api/rul/status")
     assert response.status_code == 200
@@ -168,31 +214,10 @@ def test_rul_status_is_fail_closed(client) -> None:
     assert "RUL unavailable" in body["message"]
 
 
-def test_preprocessing_and_compare_endpoints(client) -> None:
+def test_preprocessing_endpoint(client) -> None:
     preprocessing = client.get("/api/preprocessing")
     assert preprocessing.status_code == 200
     assert "feature_columns" in preprocessing.json()
-
-    comparison = client.post("/api/compare")
-    assert comparison.status_code == 200
-    compare_body = comparison.json()
-    assert "winner" in compare_body
-    assert compare_body["results"]
-
-
-def test_explainability_and_report_endpoints(client, artifact_cleanup) -> None:
-    explanation = client.get("/api/explainability")
-    assert explanation.status_code == 200
-    assert "top_features" in explanation.json()
-
-    report = client.post("/api/report")
-    assert report.status_code == 200
-    body = report.json()
-    artifact_cleanup[1].append(Path(body["report_path"]).name)
-    assert "report_path" in body
-    assert "summary" in body
-    assert 0 <= body["summary"]["observed_failure_prevalence_percent"] <= 100
-
 
 def test_upload_rejects_unrelated_csv_schema(client) -> None:
     response = client.post(
@@ -257,46 +282,6 @@ def test_headerless_cmapss_whitespace_text_is_scanned() -> None:
         filename.unlink(missing_ok=True)
 
 
-def test_cmapss_drift_profile_reads_whitespace_sensors() -> None:
-    from types import SimpleNamespace
-
-    from app.drift import _build_reference_profile
-
-    filename = UPLOADED_DATA_DIR / f"train_FD001-{uuid4().hex}.txt"
-    columns = [
-        "unit_number",
-        "time_in_cycles",
-        "operational_setting_1",
-        "operational_setting_2",
-        "operational_setting_3",
-        *[f"sensor_{index}" for index in range(1, 22)],
-    ]
-    rows = [
-        f"{unit} {cycle} 0.1 0.2 100.0 "
-        + " ".join(f"{unit * cycle * sensor / 100:.3f}" for sensor in range(1, 22))
-        for unit in range(1, 4)
-        for cycle in range(1, 11)
-    ]
-    filename.write_text("\n".join(rows), encoding="utf-8")
-    try:
-        dataset = SimpleNamespace(
-            id=999,
-            name="train_FD001.txt",
-            file_path=str(filename),
-            rul_schema_json='{"asset_column":"unit_number","time_column":"time_in_cycles","target_strategy":"run_to_failure_endpoints"}',
-            target_column=None,
-            fingerprint=None,
-        )
-        _, profile = _build_reference_profile(dataset)
-        features = profile["feature_profiles"]
-        assert len(features) == 24
-        assert "unit_number" not in features
-        assert "time_in_cycles" not in features
-        assert "sensor_1" in features
-    finally:
-        filename.unlink(missing_ok=True)
-
-
 def test_cmapss_run_to_failure_dataset_trains_rul_model(client, artifact_cleanup) -> None:
     filename = "train_FD001.txt"
     created_upload_path: Path | None = None
@@ -338,14 +323,9 @@ def test_cmapss_run_to_failure_dataset_trains_rul_model(client, artifact_cleanup
         assert training.status_code == 200, training.text
         result = training.json()
         artifact_cleanup[0].append(result["experiment_id"])
-        artifact_cleanup[1].append(Path(result["model_report"]["report_path"]).name)
         assert result["task_type"] == "rul_regression"
         assert result["target_unit"] == "cycles"
         assert result["metrics"]["test_rows"] > 0
-        report_file = REPORTS_DIR / Path(result["model_report"]["report_path"]).name
-        report_content = json.loads(report_file.read_text(encoding="utf-8"))
-        assert report_content["model"]["task_type"] == "rul_regression"
-        assert report_content["validation"]["metrics"]["test_rows"] > 0
     finally:
         if created_upload_path is not None:
             created_upload_path.unlink(missing_ok=True)
@@ -387,58 +367,6 @@ def test_upload_rejects_endpoint_derivation_for_unverified_dataset(client, artif
             finally:
                 db.close()
         uploaded_path.unlink(missing_ok=True)
-
-
-def test_upload_accepts_zip_containing_multiple_datasets(client) -> None:
-    archive_name = f"datasets-{uuid4().hex}.zip"
-    uploaded_names: list[str] = []
-    dataset_ids: list[int] = []
-    archive_bytes = io.BytesIO()
-    with zipfile.ZipFile(archive_bytes, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr(
-            "batch-one.csv",
-            "machine_id,timestamp,vibration\n"
-            + "\n".join(
-                f"A,2025-01-{day:02d},{day * 0.1}"
-                for day in range(1, 25)
-            ),
-        )
-        archive.writestr(
-            "nested/batch-two.txt",
-            "machine_id\ttimestamp\tvibration\n"
-            + "\n".join(
-                f"B\t2025-02-{day:02d}\t{day * 0.2}"
-                for day in range(1, 25)
-            ),
-        )
-        archive.writestr("ignored.pdf", b"%PDF-1.4 ignored")
-
-    try:
-        response = client.post(
-            "/api/datasets/upload",
-            files={"file": (archive_name, archive_bytes.getvalue(), "application/zip")},
-        )
-        assert response.status_code == 200, response.text
-        body = response.json()
-        assert body["archive"] is True
-        assert body["accepted_count"] == 2
-        assert len(body["datasets"]) == 2
-        for dataset in body["datasets"]:
-            dataset_ids.append(dataset["id"])
-            uploaded_names.append(dataset["name"])
-            assert (UPLOADED_DATA_DIR / dataset["name"]).exists()
-    finally:
-        db = SessionLocal()
-        try:
-            for dataset_id in dataset_ids:
-                record = db.query(DatasetRecord).filter(DatasetRecord.id == dataset_id).first()
-                if record is not None:
-                    db.delete(record)
-            db.commit()
-        finally:
-            db.close()
-        for name in uploaded_names:
-            (UPLOADED_DATA_DIR / name).unlink(missing_ok=True)
 
 
 def test_upload_accepts_failure_label_dataset_and_preserves_filename(client) -> None:
@@ -539,14 +467,8 @@ def test_upload_accepts_chronological_unlabeled_sensor_data(client, artifact_cle
         assert overview.json()["target_distribution"] == {}
         preprocessing = client.get(f"/api/preprocessing?dataset_id={dataset_id}")
         assert preprocessing.status_code == 200
-        comparison = client.post(f"/api/compare?dataset_id={dataset_id}")
-        assert comparison.status_code == 200
-        assert comparison.json()["available"] is False
         training = client.post("/api/train", json={"dataset_id": dataset_id})
         assert training.status_code == 422
-        report = client.post(f"/api/report?dataset_id={dataset_id}")
-        assert report.status_code == 200
-        artifact_cleanup[1].append(Path(report.json()["report_path"]).name)
     finally:
         db = SessionLocal()
         try:
@@ -605,11 +527,11 @@ def test_rul_training_supports_configured_columns_and_predicts(client, artifact_
     dataset_id = None
     prediction_dataset_id = None
     try:
-        rows = ["unit_code,run_step,remaining_life_h,sensor_temp,load_pct"]
+        rows = ["unit_code,run_step,remaining_life_h,failure_event,sensor_temp,load_pct"]
         for asset_index in range(8):
             for step in range(32):
                 rows.append(
-                    f"unit-{asset_index},{step},{31 - step},"
+                    f"unit-{asset_index},{step},{31 - step},{int(step == 30)},"
                     f"{20 + asset_index + step * 0.3:.2f},{60 + asset_index * 0.2 + step * 0.1:.2f}"
                 )
         response = client.post(
@@ -619,6 +541,24 @@ def test_rul_training_supports_configured_columns_and_predicts(client, artifact_
         assert response.status_code == 200
         dataset_id = response.json()["id"]
         artifact_cleanup[2].append(dataset_id)
+
+        configuration = client.put(
+            f"/api/datasets/{dataset_id}/configuration",
+            json={
+                "column_roles": {
+                    "unit_code": "machine_identifier",
+                    "run_step": "timestamp",
+                    "remaining_life_h": "rul_target",
+                    "failure_event": "failure_label",
+                    "sensor_temp": "sensor",
+                    "load_pct": "operating_condition",
+                },
+                "positive_class": "1",
+                "negative_class": "0",
+                "rul_unit": "hours",
+            },
+        )
+        assert configuration.status_code == 200, configuration.text
 
         training = client.post(
             "/api/rul/train",
@@ -689,6 +629,20 @@ def test_rul_training_supports_configured_columns_and_predicts(client, artifact_
             item["estimate"] for item in future_result["predictions"]
         )
 
+        historical_tail = client.post(
+            "/api/rul/predict/dataset-tail",
+            json={"dataset_id": dataset_id, "experiment_id": result["experiment_id"]},
+        )
+        assert historical_tail.status_code == 200, historical_tail.text
+        historical_result = historical_tail.json()
+        assert historical_result["estimate_source"] == "historical_dataset_tail"
+        assert historical_result["evaluation_scope"] == "held_out_test_assets"
+        assert historical_result["current_machine_estimate"] is False
+        assert historical_result["prediction_count"] == result["metrics"]["test_asset_count"]
+        assert all(item["current_time"] == 29 for item in historical_result["predictions"])
+        assert historical_result["unit"] == "hours"
+        assert historical_result["median_estimate"] >= 0
+
         same_dataset = client.post(
             "/api/rul/predict/dataset",
             json={"dataset_id": dataset_id, "experiment_id": result["experiment_id"]},
@@ -701,6 +655,8 @@ def test_rul_training_supports_configured_columns_and_predicts(client, artifact_
         assert status.json()["asset_column"] == "unit_code"
         assert status.json()["time_column"] == "run_step"
         assert status.json()["feature_columns"] == ["sensor_temp", "load_pct"]
+        assert status.json()["estimate"] is None
+        assert "not a current-machine estimate" in status.json()["reason"]
     finally:
         uploaded_path.unlink(missing_ok=True)
         prediction_path.unlink(missing_ok=True)
@@ -755,30 +711,6 @@ def test_anomaly_and_forecasting_and_dataset_analysis_endpoints(client) -> None:
         assert "anomaly_detection" in analysis_body["capabilities"]
         assert "time_series_forecasting" in analysis_body["capabilities"]
 
-        anomaly = client.post(
-            "/api/anomaly/detect",
-            params={"dataset_id": dataset_id, "contamination": 0.1},
-        )
-        assert anomaly.status_code == 200, anomaly.text
-        anomaly_body = anomaly.json()
-        assert anomaly_body["observations_analyzed"] == 30
-        assert anomaly_body["model"] == "Isolation Forest"
-
-        forecast = client.post(
-            "/api/forecast/run",
-            params={
-                "dataset_id": dataset_id,
-                "sensor_column": "vibration",
-                "horizon": 5,
-                "lag_count": 3,
-                "machine_id": "A",
-            },
-        )
-        assert forecast.status_code == 200, forecast.text
-        forecast_body = forecast.json()
-        assert forecast_body["model"] == "Lag-feature Random Forest"
-        assert len(forecast_body["forecast"]) == 5
-        assert "chronological holdout" in forecast_body["limitations"][1]
     finally:
         db = SessionLocal()
         try:
@@ -789,68 +721,4 @@ def test_anomaly_and_forecasting_and_dataset_analysis_endpoints(client) -> None:
                     db.commit()
         finally:
             db.close()
-        uploaded_path.unlink(missing_ok=True)
-
-
-def test_drift_monitor_configures_all_rul_datasets_and_processes_each_batch_once(
-    client, artifact_cleanup
-) -> None:
-    filename = f"drift-rul-{uuid4().hex}.csv"
-    uploaded_path = UPLOADED_DATA_DIR / filename
-    dataset_id = None
-    rows = ["machine_id,cycle,rul_hours,vibration,load_pct"]
-    for asset_index in range(8):
-        for cycle in range(30):
-            rows.append(
-                f"unit-{asset_index},{cycle},{29 - cycle},"
-                f"{1 + asset_index * 0.2 + cycle * 0.03:.3f},"
-                f"{40 + asset_index + cycle * 0.1:.2f}"
-            )
-
-    try:
-        upload = client.post(
-            "/api/datasets/upload",
-            files={"file": (filename, "\n".join(rows).encode(), "text/csv")},
-        )
-        assert upload.status_code == 200, upload.text
-        dataset_id = upload.json()["id"]
-        artifact_cleanup[2].append(dataset_id)
-
-        configured = client.post("/api/drift/configure")
-        assert configured.status_code == 200, configured.text
-        result = configured.json()
-        configured_ids = {dataset["dataset_id"] for dataset in result["datasets"]}
-        assert dataset_id in configured_ids
-        assert result["configured_count"] >= 1
-        assert result["poll_interval_seconds"] == 60
-
-        feed_directory = DRIFT_FEED_DIR / str(dataset_id)
-        assert feed_directory.is_dir()
-        batch_path = feed_directory / "batch-001.csv"
-        batch_rows = ["vibration,load_pct"]
-        batch_rows.extend("10000,1000" for _ in range(20))
-        batch_path.write_text("\n".join(batch_rows), encoding="utf-8")
-
-        checked = client.post("/api/drift/check")
-        assert checked.status_code == 200, checked.text
-        processed = next(
-            item for item in checked.json()["processed_batches"]
-            if item["dataset_id"] == dataset_id
-        )
-        assert processed["status"] == "drift_detected"
-        assert set(processed["drifted_features"]) == {"vibration", "load_pct"}
-
-        status = client.get("/api/drift/status")
-        assert status.status_code == 200
-        assert status.json()["available"] is True
-        assert status.json()["candidate_count"] == status.json()["configured_count"]
-
-        second_check = client.post("/api/drift/check")
-        assert second_check.status_code == 200, second_check.text
-        assert second_check.json()["processed_count"] == 0
-        assert any(
-            item["status"] == "already_processed"
-            for item in second_check.json()["processed_batches"]
-        )
-    finally:
         uploaded_path.unlink(missing_ok=True)

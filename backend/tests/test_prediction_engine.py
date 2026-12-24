@@ -73,7 +73,11 @@ def test_missing_compatible_model_is_reported_without_fabricated_values() -> Non
             candidate_loader=lambda: (
                 None,
                 "No completed model uses the exact AI4I 2020 feature schema.",
-            )
+            ),
+            forecast_candidate_loader=lambda: (
+                [],
+                "No validated future forecast model is available.",
+            ),
         )
         await engine.refresh()
         reading = TelemetryMessage.model_validate(
@@ -86,8 +90,10 @@ def test_missing_compatible_model_is_reported_without_fabricated_values() -> Non
         assert result["failure_prediction"]["status"] == "unsupported"
         assert result["anomaly_detection"]["score"] is None
         assert result["forecasting"]["forecast"] is None
+        assert result["forecasting"]["status"] == "warming_up"
         assert result["rul"]["estimate"] is None
         assert engine.status()["failure_prediction"]["available"] is False
+        assert engine.status()["forecasting"]["available"] is True
 
     asyncio.run(exercise())
 
@@ -112,8 +118,53 @@ def test_compatible_existing_model_uses_ai4i_features_and_emits_advisory_probabi
         assert failure["model_version"] == "test-model-v1"
         assert failure["advisory"] is True
         assert result["anomaly_detection"]["status"] == "unsupported"
-        assert result["forecasting"]["status"] == "unsupported"
+        assert result["forecasting"]["status"] == "warming_up"
         assert result["rul"]["status"] == "unsupported"
+
+    asyncio.run(exercise())
+
+
+def test_ai4i_engineered_model_accepts_raw_live_telemetry(tmp_path) -> None:
+    from app.ai4i_features import AI4I_ENGINEERED_FEATURE_SET
+    from app.services import _train_pipeline
+
+    async def exercise() -> None:
+        rows = []
+        labels = []
+        for index in range(36):
+            rows.append(
+                {
+                    "Type": ("L", "M", "H")[index % 3],
+                    "Air temperature": 295.0 + index * 0.1,
+                    "Process temperature": 305.0 + index * 0.1,
+                    "Rotational speed": 1500.0 + index * 20,
+                    "Torque": 25.0 + index * 0.5,
+                    "Tool wear": float(index * 10),
+                }
+            )
+            labels.append(int(index >= 18))
+        frame = pd.DataFrame(rows, columns=AI4I_FEATURE_NAMES)
+        model = _train_pipeline(
+            "random_forest",
+            frame,
+            pd.Series(labels),
+            42,
+            AI4I_ENGINEERED_FEATURE_SET,
+        )
+        model_path = tmp_path / "ai4i-engineered-stream.joblib"
+        joblib.dump(model, model_path)
+        engine = StreamingPredictionEngine(
+            candidate_loader=lambda: (_candidate(model_path), "")
+        )
+        await engine.refresh()
+        reading = TelemetryMessage.model_validate(
+            MachineSimulator("MACHINE_002", "M", seed=61).next_reading()
+        )
+
+        result = await engine.predict(reading)
+
+        assert result["prediction_status"] == "completed"
+        assert 0.0 <= result["failure_prediction"]["probability"] <= 1.0
 
     asyncio.run(exercise())
 
@@ -125,7 +176,11 @@ def test_incompatible_feature_order_is_rejected_without_loading_model(tmp_path) 
             candidate_loader=lambda: (
                 _candidate(model_path, tuple(reversed(AI4I_FEATURE_NAMES))),
                 "",
-            )
+            ),
+            forecast_candidate_loader=lambda: (
+                [],
+                "No validated future forecast model is available.",
+            ),
         )
         await engine.refresh()
         reading = TelemetryMessage.model_validate(
@@ -144,7 +199,11 @@ def test_prediction_capability_endpoint_reports_unsupported_models() -> None:
     api = FastAPI()
     api.include_router(prediction_router)
     api.state.prediction_engine = StreamingPredictionEngine(
-        candidate_loader=lambda: (None, "No compatible model is available.")
+        candidate_loader=lambda: (None, "No compatible model is available."),
+        forecast_candidate_loader=lambda: (
+            [],
+            "No validated future forecast model is available.",
+        ),
     )
     asyncio.run(api.state.prediction_engine.refresh())
     reading = TelemetryMessage.model_validate(

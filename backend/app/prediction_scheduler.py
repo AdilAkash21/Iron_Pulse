@@ -1,13 +1,17 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
+import numpy as np
 from pydantic import BaseModel, Field
 
+from app.health_index import HealthIndexTracker
 from app.prediction_engine import StreamingPredictionEngine
 from app.sensor_processing import SensorProcessor
+from app.streaming_forecasting import forecast_sensor_readings
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["streaming-predictions"])
@@ -71,6 +75,7 @@ class PredictionScheduler:
         processor: SensorProcessor,
         prediction_engine: StreamingPredictionEngine,
         *,
+        health_tracker: HealthIndexTracker | None = None,
         interval_seconds: float = 5,
         publish: Callable[[dict], Awaitable[None]] | None = None,
         persist: Callable[[dict], int | None] | None = None,
@@ -81,6 +86,7 @@ class PredictionScheduler:
             raise ValueError("interval_seconds must be between 0.1 and 3600")
         self.processor = processor
         self.prediction_engine = prediction_engine
+        self.health_tracker = health_tracker
         self.interval_seconds = interval_seconds
         self._publish = publish
         self._persist = persist
@@ -179,6 +185,7 @@ class PredictionScheduler:
                     return
 
                 sequence_number = reading.sequence_number
+                health = self._calculate_health(reading)
                 try:
                     result: dict[str, Any] = await self.prediction_engine.predict(reading)
                 except Exception as error:
@@ -190,12 +197,6 @@ class PredictionScheduler:
                             "sequence_number": reading.sequence_number,
                         },
                     )
-                    self._machine_status[machine_id] = {
-                        "status": "error",
-                        "scheduler_state": "failed",
-                        "sequence_number": reading.sequence_number,
-                        "error": f"Prediction failed: {type(error).__name__}.",
-                    }
                     if self._on_prediction_error is not None:
                         try:
                             await self._on_prediction_error(
@@ -212,7 +213,77 @@ class PredictionScheduler:
                                     "sequence_number": reading.sequence_number,
                                 },
                             )
-                    return
+                    result = {
+                        "machine_id": reading.machine_id,
+                        "sequence_number": reading.sequence_number,
+                        "prediction_timestamp": datetime.now(timezone.utc).isoformat(),
+                        "data_source": reading.data_source,
+                        "prediction_status": "error",
+                        "failure_prediction": {
+                            "status": "error",
+                            "probability": None,
+                            "risk_category": None,
+                            "reason": f"Prediction failed: {type(error).__name__}.",
+                        },
+                        "anomaly_detection": {
+                            "status": "error",
+                            "score": None,
+                            "classification": None,
+                            "reason": f"Prediction failed: {type(error).__name__}.",
+                        },
+                        "forecasting": {
+                            "status": "error",
+                            "forecast": None,
+                            "reason": f"Prediction failed: {type(error).__name__}.",
+                        },
+                        "rul": {
+                            "status": "error",
+                            "estimate": None,
+                            "unit": None,
+                            "reason": f"Prediction failed: {type(error).__name__}.",
+                        },
+                        "future_failure_forecasts": [],
+                    }
+                result["health"] = health
+                degradation_rul = health.get("rul") if isinstance(health, dict) else None
+                if (
+                    isinstance(degradation_rul, dict)
+                    and degradation_rul.get("available")
+                    and result.get("rul", {}).get("status") != "completed"
+                ):
+                    remaining_hours = degradation_rul.get("estimate")
+                    result["rul"] = {
+                        "status": "completed",
+                        "estimate": remaining_hours,
+                        "unit": "hours",
+                        "method": degradation_rul.get("method"),
+                        "threshold": degradation_rul.get("threshold"),
+                        "lower_estimate": degradation_rul.get("lower_estimate"),
+                        "upper_estimate": degradation_rul.get("upper_estimate"),
+                        "reason": degradation_rul.get("reason"),
+                        "advisory": True,
+                    }
+                try:
+                    result["forecasting"] = forecast_sensor_readings(
+                            self.processor.recent_readings(machine_id, limit=30)
+                    )
+                except (ValueError, FloatingPointError, OverflowError, np.linalg.LinAlgError) as error:
+                    logger.exception(
+                            "Streaming sensor forecast failed for machine %s",
+                            machine_id,
+                            extra={
+                                "machine_id": machine_id,
+                                "sequence_number": reading.sequence_number,
+                            },
+                    )
+                    result["forecasting"] = {
+                            "available": False,
+                            "status": "error",
+                            "method": "chronological linear trend",
+                            "forecast_steps": 6,
+                            "sensor_forecasts": {},
+                            "reason": f"Sensor forecast failed: {type(error).__name__}.",
+                    }
                 self._pending_results[machine_id] = (
                     reading.sequence_number,
                     result,
@@ -220,7 +291,17 @@ class PredictionScheduler:
             else:
                 sequence_number, result = pending
 
-            if result.get("prediction_status") == "completed" and self._persist is not None:
+            health_status = result.get("health", {}).get("status")
+            should_persist = (
+                result.get("prediction_status") == "completed"
+                or health_status in {
+                    "calibrating",
+                    "completed",
+                    "insufficient_data",
+                    "error",
+                }
+            )
+            if should_persist and self._persist is not None:
                 try:
                     await asyncio.to_thread(self._persist, result)
                 except Exception as error:
@@ -269,6 +350,71 @@ class PredictionScheduler:
                             "sequence_number": sequence_number,
                         },
                     )
+
+    def _calculate_health(self, reading) -> dict:
+        if self.health_tracker is None:
+            return {
+                "machine_id": reading.machine_id,
+                "sequence_number": reading.sequence_number,
+                "observation_timestamp": reading.timestamp.isoformat(),
+                "data_source": reading.data_source,
+                "status": "unavailable",
+                "health_index": None,
+                "raw_health_index": None,
+                "previous_health_index": None,
+                "degradation_rate": None,
+                "degradation_rate_change": None,
+                "degradation_trend": "insufficient_history",
+                "baseline_status": "unavailable",
+                "method": "relative_sensor_distance",
+                "model_version": "health-v1",
+                "reliability": "insufficient_data",
+                "data_quality": {
+                    "status": "unavailable",
+                    "reason": "The Health Index tracker is not configured.",
+                },
+                "feature_scores": {},
+                "event_flags": {},
+                "reason": "The Health Index tracker is not configured.",
+            }
+        try:
+            return self.health_tracker.update(
+                reading,
+                self.processor.recent_readings(reading.machine_id, limit=30),
+            )
+        except Exception as error:
+            logger.exception(
+                "Health Index update failed for machine %s",
+                reading.machine_id,
+                extra={
+                    "machine_id": reading.machine_id,
+                    "sequence_number": reading.sequence_number,
+                },
+            )
+            return {
+                "machine_id": reading.machine_id,
+                "sequence_number": reading.sequence_number,
+                "observation_timestamp": reading.timestamp.isoformat(),
+                "data_source": reading.data_source,
+                "status": "error",
+                "health_index": None,
+                "raw_health_index": None,
+                "previous_health_index": None,
+                "degradation_rate": None,
+                "degradation_rate_change": None,
+                "degradation_trend": "insufficient_history",
+                "baseline_status": "unavailable",
+                "method": "relative_sensor_distance",
+                "model_version": "health-v1",
+                "reliability": "insufficient_data",
+                "data_quality": {
+                    "status": "error",
+                    "reason": f"Health Index update failed: {type(error).__name__}.",
+                },
+                "feature_scores": {},
+                "event_flags": {},
+                "reason": f"Health Index update failed: {type(error).__name__}.",
+            }
 
     async def _run(self) -> None:
         loop = asyncio.get_running_loop()

@@ -49,10 +49,11 @@ class MinuteSensorAggregator:
         timestamp: datetime,
         reading: TelemetryMessage,
     ) -> dict:
-        values = {
-            field_name: float(getattr(reading.sensor_values, field_name))
-            for field_name in SENSOR_FIELDS
-        }
+        values = {}
+        for field_name in SENSOR_FIELDS:
+            value = getattr(reading.sensor_values, field_name)
+            if value is not None:
+                values[field_name] = float(value)
         return {
             "interval_start": interval_start,
             "interval_end": timestamp,
@@ -62,6 +63,7 @@ class MinuteSensorAggregator:
             "minimum": values.copy(),
             "maximum": values.copy(),
             "totals": values.copy(),
+            "sensor_counts": {name: 1 for name in values},
             "squared_totals": {
                 name: value * value for name, value in values.items()
             },
@@ -76,22 +78,34 @@ class MinuteSensorAggregator:
         bucket["interval_end"] = timestamp
         bucket["count"] += 1
         for field_name in SENSOR_FIELDS:
-            value = float(getattr(reading.sensor_values, field_name))
+            raw_value = getattr(reading.sensor_values, field_name)
+            if raw_value is None:
+                continue
+            value = float(raw_value)
+            if field_name not in bucket["totals"]:
+                bucket["first_values"][field_name] = value
+                bucket["sensor_counts"][field_name] = 0
+                bucket["minimum"][field_name] = value
+                bucket["maximum"][field_name] = value
+                bucket["totals"][field_name] = 0.0
+                bucket["squared_totals"][field_name] = 0.0
             bucket["last_values"][field_name] = value
             bucket["minimum"][field_name] = min(bucket["minimum"][field_name], value)
             bucket["maximum"][field_name] = max(bucket["maximum"][field_name], value)
             bucket["totals"][field_name] += value
             bucket["squared_totals"][field_name] += value * value
+            bucket["sensor_counts"][field_name] += 1
 
     @staticmethod
     def _finalize(machine_id: str, bucket: dict) -> dict:
         count = bucket["count"]
         elapsed = (bucket["interval_end"] - bucket["interval_start"]).total_seconds()
         sensors = {}
-        for field_name in SENSOR_FIELDS:
-            average = bucket["totals"][field_name] / count
+        for field_name, total in bucket["totals"].items():
+            sensor_count = bucket["sensor_counts"][field_name]
+            average = total / sensor_count
             variance = max(
-                bucket["squared_totals"][field_name] / count - average * average,
+                bucket["squared_totals"][field_name] / sensor_count - average * average,
                 0.0,
             )
             rate = (

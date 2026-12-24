@@ -25,6 +25,7 @@ from app.core.config import (
 from app.database import SessionLocal, engine
 from app.models import (
     DiagnosticReadingRecord,
+    MachineHealthRecord,
     MachineAlertRecord,
     MachineRecord,
     PredictionRecord,
@@ -37,9 +38,76 @@ router = APIRouter(tags=["streaming-storage"])
 logger = logging.getLogger(__name__)
 
 
+def _as_utc(value: datetime | str | None) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if value.tzinfo is None or value.utcoffset() is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _finish_machine_run(record: MachineRecord, ended_at: datetime) -> None:
+    started_at = _as_utc(record.current_run_started_at)
+    if started_at is not None:
+        duration = max(0.0, (ended_at - started_at).total_seconds())
+        record.cumulative_runtime_seconds = float(
+            record.cumulative_runtime_seconds or 0.0
+        ) + duration
+        record.current_run_started_at = None
+
+
+def _apply_machine_operating_status(
+    record: MachineRecord,
+    operating_status: str,
+    observed_at: datetime,
+) -> None:
+    last_update = _as_utc(record.runtime_updated_at)
+    if last_update is not None and observed_at < last_update:
+        return
+
+    was_running = record.current_run_started_at is not None
+    is_running = operating_status == "running"
+    if was_running and not is_running:
+        _finish_machine_run(record, observed_at)
+    elif is_running and not was_running:
+        record.current_run_started_at = observed_at
+
+    record.operating_status = operating_status
+    record.runtime_updated_at = observed_at
+
+
+def recover_interrupted_machine_runtimes() -> int:
+    db = SessionLocal()
+    recovered = 0
+    now = datetime.now(timezone.utc)
+    try:
+        records = db.query(MachineRecord).all()
+        for record in records:
+            if record.current_run_started_at is not None:
+                last_update = _as_utc(record.runtime_updated_at)
+                started_at = _as_utc(record.current_run_started_at)
+                _finish_machine_run(record, last_update or started_at or now)
+                recovered += 1
+            if record.operating_status == "running":
+                record.operating_status = (
+                    "registered" if record.data_source == "mqtt" else "stopped"
+                )
+            record.runtime_updated_at = now
+        db.commit()
+        return recovered
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 def register_machines(machine_statuses: list[dict]) -> None:
     db = SessionLocal()
     try:
+        observed_at = datetime.now(timezone.utc)
         for machine in machine_statuses:
             record = db.get(MachineRecord, machine["machine_id"])
             if record is None:
@@ -50,11 +118,84 @@ def register_machines(machine_statuses: list[dict]) -> None:
             record.location = machine.get("location")
             record.machine_type = machine.get("machine_type")
             record.data_source = "simulated"
-            record.operating_status = machine["state"]
+            _apply_machine_operating_status(record, machine["state"], observed_at)
         db.commit()
     except Exception:
         db.rollback()
         raise
+    finally:
+        db.close()
+
+
+def update_machine_runtime_statuses(
+    machine_statuses: list[dict],
+    *,
+    observed_at: datetime | None = None,
+    default_data_source: str = "simulated",
+) -> None:
+    timestamp = _as_utc(observed_at) or datetime.now(timezone.utc)
+    db = SessionLocal()
+    try:
+        for machine in machine_statuses:
+            machine_id = machine["machine_id"]
+            record = db.get(MachineRecord, machine_id)
+            if record is None:
+                record = MachineRecord(
+                    machine_id=machine_id,
+                    data_source=machine.get("data_source", default_data_source),
+                )
+                db.add(record)
+            _apply_machine_operating_status(record, machine["state"], timestamp)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def record_machine_operating_status(
+    machine_id: str,
+    operating_status: str,
+    observed_at: datetime,
+    data_source: str,
+) -> None:
+    update_machine_runtime_statuses(
+        [{
+            "machine_id": machine_id,
+            "state": operating_status,
+            "data_source": data_source,
+        }],
+        observed_at=observed_at,
+        default_data_source=data_source,
+    )
+
+
+def get_machine_runtime_status(machine_ids: list[str]) -> dict[str, dict]:
+    if not machine_ids:
+        return {}
+    db = SessionLocal()
+    try:
+        records = (
+            db.query(MachineRecord)
+            .filter(MachineRecord.machine_id.in_(machine_ids))
+            .all()
+        )
+        return {
+            record.machine_id: {
+                "current_run_started_at": (
+                    _as_utc(record.current_run_started_at).isoformat().replace(
+                        "+00:00", "Z"
+                    )
+                    if record.current_run_started_at is not None
+                    else None
+                ),
+                "cumulative_runtime_seconds": float(
+                    record.cumulative_runtime_seconds or 0.0
+                ),
+            }
+            for record in records
+        }
     finally:
         db.close()
 
@@ -73,6 +214,16 @@ def machine_registry(request: Request) -> list[dict]:
                 "machine_type": record.machine_type,
                 "data_source": record.data_source,
                 "operating_status": record.operating_status,
+                "current_run_started_at": (
+                    _as_utc(record.current_run_started_at).isoformat().replace(
+                        "+00:00", "Z"
+                    )
+                    if record.current_run_started_at is not None
+                    else None
+                ),
+                "cumulative_runtime_seconds": float(
+                    record.cumulative_runtime_seconds or 0.0
+                ),
             }
             for record in records
         ]
@@ -149,53 +300,132 @@ def finish_streaming_session(session_id: str, *, status: str = "stopped") -> Non
         db.close()
 
 
-def persist_completed_prediction(
+def persist_streaming_result(
     result: dict,
     *,
     session_id: str,
+    persist_prediction: bool = True,
+    persist_health: bool = True,
 ) -> int | None:
-    if result.get("prediction_status") != "completed":
+    prediction_completed = (
+        persist_prediction
+        and result.get("prediction_status") == "completed"
+    )
+    health = result.get("health")
+    health_status = health.get("status") if isinstance(health, dict) else None
+    health_available = (
+        persist_health
+        and health_status in {
+            "calibrating",
+            "completed",
+            "insufficient_data",
+            "error",
+        }
+    )
+    if not prediction_completed and not health_available:
         return None
 
-    failure = result["failure_prediction"]
+    failure = result.get("failure_prediction", {})
     experiment_id = failure.get("experiment_id")
     db = SessionLocal()
     try:
-        record = StreamingPredictionRecord(
-            session_id=session_id,
-            machine_id=result["machine_id"],
-            sequence_number=int(result["sequence_number"]),
-            prediction_timestamp=datetime.fromisoformat(result["prediction_timestamp"]),
-            experiment_id=experiment_id,
-            dataset_id=failure.get("dataset_id"),
-            data_source=result["data_source"],
-            prediction_status=result["prediction_status"],
-            failure_probability=failure.get("probability"),
-            risk_category=failure.get("risk_category"),
-            anomaly_score=result.get("anomaly_detection", {}).get("score"),
-            forecast_json=json.dumps(
-                result.get("forecasting"),
-                allow_nan=False,
-                separators=(",", ":"),
-            ),
-            rul_estimate=result.get("rul", {}).get("estimate"),
-            rul_status=result.get("rul", {}).get("status"),
-            model_version=failure.get("model_version"),
-            result_json=json.dumps(
-                result,
-                allow_nan=False,
-                separators=(",", ":"),
-            ),
-        )
-        db.add(record)
+        prediction_id = None
+        if prediction_completed:
+            prediction_record = StreamingPredictionRecord(
+                session_id=session_id,
+                machine_id=result["machine_id"],
+                sequence_number=int(result["sequence_number"]),
+                prediction_timestamp=datetime.fromisoformat(
+                    result["prediction_timestamp"]
+                ),
+                experiment_id=experiment_id,
+                dataset_id=failure.get("dataset_id"),
+                data_source=result["data_source"],
+                prediction_status=result["prediction_status"],
+                failure_probability=failure.get("probability"),
+                risk_category=failure.get("risk_category"),
+                anomaly_score=result.get("anomaly_detection", {}).get("score"),
+                forecast_json=json.dumps(
+                    result.get("forecasting"),
+                    allow_nan=False,
+                    separators=(",", ":"),
+                ),
+                rul_estimate=result.get("rul", {}).get("estimate"),
+                rul_status=result.get("rul", {}).get("status"),
+                model_version=failure.get("model_version"),
+                result_json=json.dumps(
+                    result,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                ),
+            )
+            db.add(prediction_record)
+            db.flush()
+            prediction_id = prediction_record.id
+
+        health_id = None
+        if health_available:
+            public_health = {
+                key: value
+                for key, value in health.items()
+                if key != "state"
+            }
+            health_record = MachineHealthRecord(
+                session_id=session_id,
+                machine_id=result["machine_id"],
+                sequence_number=int(result["sequence_number"]),
+                observation_timestamp=datetime.fromisoformat(
+                    health["observation_timestamp"]
+                ),
+                data_source=health["data_source"],
+                status=health_status,
+                health_index=health.get("health_index"),
+                raw_health_index=health.get("raw_health_index"),
+                previous_health_index=health.get("previous_health_index"),
+                degradation_rate=health.get("degradation_rate"),
+                degradation_rate_change=health.get("degradation_rate_change"),
+                degradation_trend=health.get("degradation_trend"),
+                baseline_status=health.get("baseline_status"),
+                method=health.get("method"),
+                model_version=health.get("model_version"),
+                reliability=health.get("reliability"),
+                observation_json=json.dumps(
+                    public_health,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                ),
+                state_json=json.dumps(
+                    health.get("state") or {},
+                    allow_nan=False,
+                    separators=(",", ":"),
+                ),
+            )
+            db.add(health_record)
+            db.flush()
+            health_id = health_record.id
+
         db.commit()
-        db.refresh(record)
-        return record.id
+        if prediction_id is not None:
+            return prediction_id
+        return health_id
     except Exception:
         db.rollback()
         raise
     finally:
         db.close()
+
+
+def persist_completed_prediction(
+    result: dict,
+    *,
+    session_id: str,
+) -> int | None:
+    return persist_streaming_result(
+        result,
+        session_id=session_id,
+        persist_prediction=True,
+        persist_health=False,
+    )
 
 
 def persist_minute_summary(summary: dict, *, session_id: str | None = None) -> int:
@@ -491,6 +721,11 @@ def prediction_history_csv() -> str:
                 "risk_category",
                 "data_source",
                 "input_features",
+                "health_index",
+                "degradation_rate",
+                "degradation_trend",
+                "health_status",
+                "health_reliability",
             ]
         )
         for record in legacy_records:
@@ -513,10 +748,16 @@ def prediction_history_csv() -> str:
                         ensure_ascii=True,
                         sort_keys=True,
                     ),
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
                 ]
             )
         for record in streaming_records:
             result = json.loads(record.result_json)
+            health = result.get("health", {})
             writer.writerow(
                 [
                     record.id,
@@ -534,6 +775,11 @@ def prediction_history_csv() -> str:
                         ensure_ascii=True,
                         sort_keys=True,
                     ),
+                    health.get("health_index", ""),
+                    health.get("degradation_rate", ""),
+                    health.get("degradation_trend", ""),
+                    health.get("status", ""),
+                    health.get("reliability", ""),
                 ]
             )
         return output.getvalue()
@@ -558,6 +804,18 @@ def get_storage_status(sensor_processor) -> dict:
             db.query(
                 func.coalesce(
                     func.sum(func.length(StreamingPredictionRecord.result_json)),
+                    0,
+                )
+            ).scalar()
+            or 0
+        )
+        health_history_count = (
+            db.query(func.count(MachineHealthRecord.id)).scalar() or 0
+        )
+        health_history_bytes = (
+            db.query(
+                func.coalesce(
+                    func.sum(func.length(MachineHealthRecord.observation_json)),
                     0,
                 )
             ).scalar()
@@ -621,6 +879,8 @@ def get_storage_status(sensor_processor) -> dict:
         "aggregated_sensor_size_bytes": aggregate_bytes,
         "prediction_history_size_bytes": prediction_bytes + streaming_prediction_bytes,
         "prediction_history_records": prediction_count + streaming_prediction_count,
+        "health_history_size_bytes": health_history_bytes,
+        "health_history_records": health_history_count,
         "diagnostic_data_size_bytes": diagnostic_bytes,
         "available_disk_bytes": disk.free,
         "disk_space_warning": disk.free <= LOW_DISK_SPACE_WARNING_BYTES,
@@ -678,6 +938,51 @@ def get_streaming_prediction_history(
         db.close()
 
 
+def load_latest_health_state(machine_id: str) -> dict | None:
+    db = SessionLocal()
+    try:
+        record = (
+            db.query(MachineHealthRecord)
+            .filter(MachineHealthRecord.machine_id == machine_id)
+            .order_by(
+                MachineHealthRecord.observation_timestamp.desc(),
+                MachineHealthRecord.id.desc(),
+            )
+            .first()
+        )
+        if record is None:
+            return None
+        state = json.loads(record.state_json)
+        return state if isinstance(state, dict) else None
+    finally:
+        db.close()
+
+
+def get_streaming_health_history(
+    *,
+    machine_id: str | None = None,
+    limit: int = 1000,
+) -> list[dict]:
+    if not 1 <= limit <= 100000:
+        raise ValueError("limit must be between 1 and 100000")
+    db = SessionLocal()
+    try:
+        query = db.query(MachineHealthRecord)
+        if machine_id is not None:
+            query = query.filter(MachineHealthRecord.machine_id == machine_id)
+        records = (
+            query.order_by(
+                MachineHealthRecord.observation_timestamp.desc(),
+                MachineHealthRecord.id.desc(),
+            )
+            .limit(limit)
+            .all()
+        )
+        return [json.loads(record.observation_json) for record in reversed(records)]
+    finally:
+        db.close()
+
+
 @router.get("/api/storage/status")
 def storage_status(request: Request) -> dict:
     return get_storage_status(request.app.state.sensor_processor)
@@ -703,6 +1008,14 @@ def streaming_prediction_history(
     limit: int = Query(default=1000, ge=1, le=100000),
 ) -> list[dict]:
     return get_streaming_prediction_history(machine_id=machine_id, limit=limit)
+
+
+@router.get("/api/streaming/health-history")
+def streaming_health_history(
+    machine_id: str | None = None,
+    limit: int = Query(default=1000, ge=1, le=100000),
+) -> list[dict]:
+    return get_streaming_health_history(machine_id=machine_id, limit=limit)
 
 
 @router.get("/api/streaming/predictions/export.csv")

@@ -1,0 +1,140 @@
+metadata:
+  generated: "2026-12-24"
+  source_spec: "User simplification request"
+  target_plan: "plan.md"
+
+summary:
+  total_requirements: 13
+  covered_requirements: 13
+  missing_requirements: 0
+  coverage_percentage: 100.0
+
+requirements:
+  - req_id: "REQ-001"
+    req_description: "Preserve Live Monitoring unchanged"
+    priority: "P0"
+    plan_mapping:
+      phase: "Phase-1"
+      phase_name: "Protected Baseline and Safety"
+      items:
+        - item_id: "1.1"
+          description: "Protect live files and behavior"
+    notes: "Live file hashes and live API checks are mandatory."
+  - req_id: "REQ-002"
+    req_description: "Keep failure-prediction workflow"
+    priority: "P0"
+    plan_mapping:
+      phase: "Phase-3"
+      phase_name: "Simplify Dataset and Classification Flow"
+      items:
+        - item_id: "3.1"
+          description: "Simplify dataset ingestion"
+        - item_id: "3.2"
+          description: "Extract core classification responsibilities"
+  - req_id: "REQ-003"
+    req_description: "Keep future failure probability"
+    priority: "P0"
+    plan_mapping:
+      phase: "Phase-6"
+      phase_name: "Final Validation"
+      items:
+        - item_id: "6.1"
+          description: "Validate future failure probability"
+  - req_id: "REQ-004"
+    req_description: "Keep RUL and Health Index dashboard outputs"
+    priority: "P0"
+    plan_mapping:
+      phase: "Phase-2"
+      phase_name: "Remove Operations-Only Features"
+      items:
+        - item_id: "2.1"
+          description: "Keep RUL and Health Index; remove drift"
+  - req_id: "REQ-005"
+    req_description: "Remove drift operations extras"
+    priority: "P1"
+    plan_mapping:
+      phase: "Phase-2"
+      phase_name: "Remove Operations-Only Features"
+      items:
+        - item_id: "2.1"
+          description: "Remove drift"
+  - req_id: "REQ-006"
+    req_description: "Remove batch anomaly and forecasting extras"
+    priority: "P1"
+    plan_mapping:
+      phase: "Phase-2"
+      phase_name: "Remove Operations-Only Features"
+      items:
+        - item_id: "2.2"
+          description: "Remove batch anomaly and forecasting"
+  - req_id: "REQ-007"
+    req_description: "Remove reports, explainability, and model comparison"
+    priority: "P1"
+    plan_mapping:
+      phase: "Phase-2"
+      phase_name: "Remove Operations-Only Features"
+      items:
+        - item_id: "2.3"
+          description: "Remove report/explainability/comparison surfaces"
+  - req_id: "REQ-008"
+    req_description: "Simplify dataset ingestion"
+    priority: "P1"
+    plan_mapping:
+      phase: "Phase-3"
+      phase_name: "Simplify Dataset and Classification Flow"
+      items:
+        - item_id: "3.1"
+          description: "Keep CSV/TXT and generic understanding"
+  - req_id: "REQ-009"
+    req_description: "Extract core backend responsibilities"
+    priority: "P1"
+    plan_mapping:
+      phase: "Phase-3"
+      phase_name: "Simplify Dataset and Classification Flow"
+      items:
+        - item_id: "3.2"
+          description: "Extract focused dataset/classification/RUL modules"
+  - req_id: "REQ-010"
+    req_description: "Simplify operations frontend"
+    priority: "P1"
+    plan_mapping:
+      phase: "Phase-4"
+      phase_name: "Simplify the Operations Frontend"
+      items:
+        - item_id: "4.1"
+          description: "Extract focused operations components"
+  - req_id: "REQ-011"
+    req_description: "Clean generated storage safely"
+    priority: "P0"
+    plan_mapping:
+      phase: "Phase-5"
+      phase_name: "Safe Storage Cleanup"
+      items:
+        - item_id: "5.1"
+          description: "Apply model/dataset retention policy"
+  - req_id: "REQ-012"
+    req_description: "Preserve database compatibility"
+    priority: "P0"
+    plan_mapping:
+      phase: "Phase-1"
+      phase_name: "Protected Baseline and Safety"
+      items:
+        - item_id: "1.1"
+          description: "Backup database and keep compatibility"
+  - req_id: "REQ-013"
+    req_description: "Validate retained behavior"
+    priority: "P0"
+    plan_mapping:
+      phase: "Phase-6"
+      phase_name: "Final Validation"
+      items:
+        - item_id: "6.1"
+          description: "Run full validation"
+
+missing_requirements: []
+orphan_plan_items: []
+
+validation:
+  passed: true
+  errors: []
+  warnings: []

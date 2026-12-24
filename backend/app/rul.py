@@ -226,14 +226,19 @@ def get_rul_status(dataset_id: int | None = None) -> dict[str, Any]:
     db = SessionLocal()
     try:
         dataset = db.query(DatasetRecord).filter(DatasetRecord.id == dataset_id).first()
-        if dataset is None:
+        if dataset is None or dataset.source == "archived":
+            reason = (
+                "The dataset was removed; its training history is archived."
+                if dataset is not None
+                else "The selected dataset was not found."
+            )
             return {
                 "status": "not_available",
                 "available": False,
                 "dataset_id": dataset_id,
                 "estimate": None,
                 "message": RUL_UNAVAILABLE_MESSAGE,
-                "reason": "The selected dataset was not found.",
+                "reason": reason,
                 "advisory": True,
             }
         experiments = (
@@ -272,13 +277,17 @@ def get_rul_status(dataset_id: int | None = None) -> dict[str, Any]:
             and artifact_path.is_file()
         )
         if available:
-            reason = "The model beat a median-RUL baseline on held-out asset histories. Predictions remain advisory."
+            reason = (
+                "The model passed held-out asset validation, but validation labels are not a current-machine "
+                "estimate. A current estimate requires live degradation history or partial-history sensor data."
+            )
         elif not same_data:
             reason = "The dataset changed after this model was trained. Train and validate it again."
         elif not artifact_path.is_file():
             reason = "The trained model artifact is missing. Train the model again."
         else:
             reason = "Held-out asset validation did not pass the baseline quality gate; no estimate is enabled."
+
         return {
             "status": "available" if available else "not_available",
             "available": available,

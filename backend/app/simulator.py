@@ -10,11 +10,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.ai4i_features import AI4I_FEATURE_NAMES
 from app.streaming_storage import (
+    clear_machine_history,
     get_machine_runtime_status,
     update_machine_runtime_statuses,
 )
@@ -722,6 +723,28 @@ class SimulatorManager:
         await self.stop(machine_id)
         return await self.start(machine_id)
 
+    async def reset(self, machine_id: str | None = None) -> dict:
+        await self.stop(machine_id)
+        selected_ids = {
+            state.simulator.machine_id
+            for state in self._select_machines(machine_id)
+        }
+        machine_types = ("L", "M", "H")
+        for index, selected_id in enumerate(self._machines):
+            if selected_id not in selected_ids:
+                continue
+            self._machines[selected_id] = _MachineState(
+                simulator=MachineSimulator(
+                    machine_id=selected_id,
+                    machine_type=machine_types[index],
+                    seed=self.seed + index,
+                    equipment_type=MACHINE_EQUIPMENT_TYPES[index],
+                ),
+                resume_event=asyncio.Event(),
+            )
+            self._machines[selected_id].resume_event.set()
+        return await self.start(machine_id)
+
     async def pause(self, machine_id: str | None = None) -> dict:
         for state in self._select_machines(machine_id):
             if state.running:
@@ -901,6 +924,39 @@ async def restart_simulator(request: Request, machine_id: str | None = None) -> 
     if machine_id is not None:
         _validate_machine(manager, machine_id)
     return await _record_and_include_machine_runtime(await manager.restart(machine_id))
+
+
+@router.post("/api/simulator/reset")
+async def reset_simulator(
+    request: Request,
+    machine_id: str | None = None,
+    clear_history: bool = Query(...),
+) -> dict:
+    manager = _manager(request)
+    if machine_id is not None:
+        _validate_machine(manager, machine_id)
+    if not clear_history:
+        raise HTTPException(
+            status_code=400,
+            detail="A full reset requires clear_history=true; use restart to retain history.",
+        )
+
+    machine_ids = (
+        [machine_id]
+        if machine_id is not None
+        else list(manager.machine_ids)
+    )
+    await manager.stop(machine_id)
+    await request.app.state.prediction_scheduler.reset_machines(machine_ids)
+    await request.app.state.alert_service.reset_machines(machine_ids)
+
+    async with request.app.state.sensor_storage_lock:
+        request.app.state.sensor_processor.reset_machines(machine_ids)
+        request.app.state.streaming_event_hub.reset_machines(machine_ids)
+        await asyncio.to_thread(clear_machine_history, machine_ids)
+
+    status = await manager.reset(machine_id)
+    return await _record_and_include_machine_runtime(status)
 
 
 @router.post("/api/simulator/pause")

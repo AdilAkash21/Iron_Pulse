@@ -823,6 +823,13 @@ def save_dataset_configuration(
         record = db.query(DatasetRecord).filter(DatasetRecord.id == dataset_id).first()
         if record is None:
             raise HTTPException(status_code=404, detail=f"Dataset {dataset_id} was not found.")
+        try:
+            existing_configuration = json.loads(record.configuration_json or "{}")
+        except json.JSONDecodeError:
+            existing_configuration = {}
+        simulator_training = existing_configuration.get("simulator_training")
+        if isinstance(simulator_training, dict):
+            configuration["simulator_training"] = simulator_training
         record.configuration_json = json.dumps(configuration, allow_nan=False)
         if rul_column and rul_usable:
             record.target_column = rul_column

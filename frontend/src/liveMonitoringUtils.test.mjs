@@ -29,11 +29,12 @@ try {
   rmSync(temporaryDirectory, { recursive: true, force: true })
 }
 
-test('filters historical data at the selected time boundary and ignores invalid timestamps', () => {
+test('filters historical data inside the selected time window and ignores invalid timestamps', () => {
   const records = [
     { timestamp: '2026-12-22T18:00:00Z', value: 1 },
     { timestamp: 'not-a-date', value: 2 },
     { timestamp: '2026-12-22T18:01:00Z', value: 3 },
+    { timestamp: '2026-12-22T18:02:00Z', value: 4 },
   ]
 
   assert.deepEqual(
@@ -41,9 +42,46 @@ test('filters historical data at the selected time boundary and ignores invalid 
       records,
       (record) => record.timestamp,
       Date.parse('2026-12-22T18:01:00Z'),
+      Date.parse('2026-12-22T18:01:00Z'),
     ),
     [{ timestamp: '2026-12-22T18:01:00Z', value: 3 }],
   )
+})
+
+test('adds future chart padding after the latest forecast point', () => {
+  const rangeStart = Date.parse('2026-12-22T18:00:00Z')
+  const rangeEnd = Date.parse('2026-12-22T19:00:00Z')
+  const points = [
+    { timestamp: '2026-12-22T18:50:00Z', value: 10 },
+    { timestamp: '2026-12-22T19:05:00Z', value: 12 },
+    { timestamp: 'invalid', value: 11 },
+  ]
+
+  assert.deepEqual(
+    utilities.getTimeSeriesDomain(points, rangeStart, rangeEnd),
+    { start: rangeStart, end: Date.parse('2026-12-22T19:05:00Z') },
+  )
+  assert.deepEqual(
+    utilities.getTimeSeriesDomain(points.slice(0, 1), rangeStart, rangeEnd),
+    { start: rangeStart, end: rangeEnd },
+  )
+  assert.deepEqual(
+    utilities.getTimeSeriesDomain(points.slice(0, 1), rangeStart, rangeEnd, 20 * 60 * 1000),
+    { start: rangeStart, end: rangeEnd + 20 * 60 * 1000 },
+  )
+  assert.deepEqual(
+    utilities.getTimeSeriesDomain(points, rangeStart, rangeEnd, 20 * 60 * 1000),
+    { start: rangeStart, end: Date.parse('2026-12-22T19:25:00Z') },
+  )
+})
+
+test('detects when a chart time range crosses the local calendar date', () => {
+  const beforeMidnight = new Date(2026, 11, 25, 23, 58).getTime()
+  const afterMidnight = new Date(2026, 11, 26, 0, 58).getTime()
+  const sameDay = new Date(2026, 11, 25, 23, 59).getTime()
+
+  assert.equal(utilities.timeRangeCrossesLocalDate(beforeMidnight, afterMidnight), true)
+  assert.equal(utilities.timeRangeCrossesLocalDate(beforeMidnight, sameDay), false)
 })
 
 test('sorts graph points chronologically without mutating the caller array', () => {
@@ -54,6 +92,74 @@ test('sorts graph points chronologically without mutating the caller array', () 
 
   assert.deepEqual(utilities.sortTimePoints(points).map((point) => point.value), [1, 2])
   assert.equal(points[0].value, 2)
+})
+
+test('deduplicates live/history records by key and prefers the latest record', () => {
+  const history = [
+    { id: 'machine:1', value: 'stored' },
+    { id: 'machine:2', value: 'other' },
+  ]
+  const live = { id: 'machine:1', value: 'live' }
+
+  assert.deepEqual(
+    utilities.deduplicateByKey([...history, live], (record) => record.id),
+    [live, history[1]],
+  )
+})
+
+test('breaks time-series segments at missing values and long data gaps', () => {
+  const start = Date.parse('2026-12-22T18:00:00Z')
+  const points = [
+    { timestamp: new Date(start).toISOString(), value: 1 },
+    { timestamp: new Date(start + 60_000).toISOString(), value: 2 },
+    { timestamp: new Date(start + 90_000).toISOString(), value: null },
+    { timestamp: new Date(start + 120_000).toISOString(), value: 3 },
+    { timestamp: new Date(start + 600_000).toISOString(), value: 4 },
+  ]
+
+  assert.deepEqual(
+    utilities.splitTimePointsIntoSegments(points, 180_000).map((segment) => (
+      segment.map((point) => point.value)
+    )),
+    [[1, 2], [3], [4]],
+  )
+})
+
+test('formats probabilities as percentages while preserving other chart units', () => {
+  assert.equal(utilities.formatTimeSeriesValue(0.236, 'probability'), '23.6%')
+  assert.equal(utilities.formatTimeSeriesValue(74.2, 'health'), '74.2%')
+  assert.equal(utilities.formatTimeSeriesValue(56.789, '°C'), '56.79 °C')
+})
+
+test('retains the newest completed forecast when later predictions are incomplete or older', () => {
+  const firstForecast = {
+    predictionTimestamp: '2026-12-22T18:00:00Z',
+    method: 'linear trend',
+    forecasts: {
+      temperature_c: { status: 'completed', forecast: [{ timestamp: '2026-12-22T18:01:00Z', value: 71 }] },
+    },
+  }
+  const initial = utilities.mergeCompletedForecastSnapshots({}, [firstForecast])
+  const merged = utilities.mergeCompletedForecastSnapshots(initial, [
+    {
+      predictionTimestamp: '2026-12-22T18:02:00Z',
+      forecasts: {
+        temperature_c: { status: 'warming_up', forecast: [] },
+        vibration_mm_s: { status: 'completed', forecast: [{ timestamp: '2026-12-22T18:03:00Z', value: 4 }] },
+      },
+    },
+    {
+      predictionTimestamp: '2026-12-22T17:59:00Z',
+      forecasts: {
+        temperature_c: { status: 'completed', forecast: [{ timestamp: '2026-12-22T18:00:00Z', value: 65 }] },
+      },
+    },
+  ])
+
+  assert.equal(merged.temperature_c.forecast.forecast[0].value, 71)
+  assert.equal(merged.temperature_c.predictionTimestamp, firstForecast.predictionTimestamp)
+  assert.equal(merged.vibration_mm_s.forecast.forecast[0].value, 4)
+  assert.deepEqual(Object.keys(initial), ['temperature_c'])
 })
 
 test('formats storage sizes and rejects invalid values', () => {

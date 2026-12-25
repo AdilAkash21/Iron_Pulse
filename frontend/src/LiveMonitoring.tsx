@@ -1,10 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   assessMachineOperatingLimits,
+  deduplicateByKey,
   filterByTimeRange,
   formatBytes,
   formatRuntime,
+  formatTimeSeriesValue,
+  getTimeSeriesDomain,
+  mergeCompletedForecastSnapshots,
   sortTimePoints,
+  splitTimePointsIntoSegments,
+  timeRangeCrossesLocalDate,
+  type ForecastSnapshot,
   type TimePoint,
 } from './liveMonitoringUtils'
 
@@ -12,6 +19,7 @@ const API_BASE_URL = (
   import.meta.env.VITE_API_BASE_URL?.replace(/\/+$/, '')
   || (import.meta.env.DEV ? '' : 'https://ironpulse-production-a506cf20.up.railway.app')
 )
+const CHART_FUTURE_PADDING_MS = 20 * 60 * 1000
 const MACHINE_IDS = ['MACHINE_001', 'MACHINE_002', 'MACHINE_003']
 const MACHINE_LABELS: Record<string, string> = {
   MACHINE_001: 'Electric Motor',
@@ -159,11 +167,6 @@ type Prediction = {
     risk_category: string | null
     reason?: string
   }
-  anomaly_detection: {
-    score: number | null
-    status: string
-    reason?: string
-  }
   forecasting: {
     forecast: number | null
     status: string
@@ -285,7 +288,6 @@ type PredictionCapabilities = {
       algorithm: string
     }>
   }
-  anomaly_detection: Capability
   forecasting: Capability
   rul: Capability
 }
@@ -350,102 +352,323 @@ function TimeSeriesChart({
   title,
   unit,
   points,
+  forecastPoints,
+  gapThresholdMs = Number.POSITIVE_INFINITY,
   emptyMessage,
   description,
+  badge,
+  timeWindow,
 }: {
   title: string
   unit: string
   points: TimePoint[]
+  forecastPoints?: TimePoint[]
+  gapThresholdMs?: number
   emptyMessage: string
   description?: string
+  badge?: string
+  timeWindow: { start: number; end: number }
 }) {
-  const values = points.filter((point): point is { timestamp: string; value: number } => (
-    point.value !== null && Number.isFinite(point.value)
-  ))
-  if (values.length === 0) {
+  const isProbability = unit === 'probability'
+  const isHealth = unit === 'health'
+  const isPercentage = isProbability || isHealth
+  const isRul = title.toLowerCase().includes('remaining')
+  const isSimulatorEstimate = title.toLowerCase().includes('simulator-only')
+  const forecastExpected = forecastPoints !== undefined
+  const forecastInput = forecastPoints ?? []
+  const tone = isProbability
+    ? 'probability'
+    : isSimulatorEstimate
+      ? 'simulator'
+      : isRul
+        ? 'rul'
+        : 'sensor'
+  const withinRange = (timestamp: string) => {
+    const milliseconds = Date.parse(timestamp)
+    return Number.isFinite(milliseconds)
+      && milliseconds >= timeWindow.start
+      && milliseconds <= timeWindow.end
+  }
+  const actualSegments = splitTimePointsIntoSegments(points, gapThresholdMs)
+    .map((segment) => segment.filter((point) => withinRange(point.timestamp)))
+    .filter((segment) => segment.length > 0)
+  const forecastSegments = splitTimePointsIntoSegments(forecastInput, gapThresholdMs)
+    .map((segment) => segment.filter((point) => Date.parse(point.timestamp) > timeWindow.end))
+    .filter((segment) => segment.length > 0)
+  const actualValues = actualSegments.flat()
+  const futureValues = forecastSegments.flat()
+  const timeDomain = getTimeSeriesDomain(
+    [...actualValues, ...futureValues],
+    timeWindow.start,
+    timeWindow.end,
+    CHART_FUTURE_PADDING_MS,
+  )
+
+  const formatValue = (value: number) => formatTimeSeriesValue(value, unit)
+
+  if (actualValues.length === 0 && futureValues.length === 0) {
     return (
-      <article className="live-chart-card">
-        <h4>{title}</h4>
-        {description && <p className="live-chart-description">{description}</p>}
+      <article
+        className="live-chart-card"
+        data-chart-tone={tone}
+      >
+        <header className="live-chart-header">
+          <div>
+            <div className="live-chart-title-row">
+              <h4>{title}</h4>
+              {badge && <span className="live-chart-method-badge">{badge}</span>}
+            </div>
+            {description && <p className="live-chart-description">{description}</p>}
+          </div>
+          <span className="live-chart-observation-count">0 <span>points</span></span>
+        </header>
         <p className="live-chart-empty">{emptyMessage}</p>
       </article>
     )
   }
 
-  const width = 640
-  const height = 260
-  const margin = { top: 16, right: 18, bottom: 36, left: 52 }
+  const width = 860
+  const height = 440
+  const margin = { top: 24, right: 36, bottom: 54, left: 84 }
   const plotWidth = width - margin.left - margin.right
   const plotHeight = height - margin.top - margin.bottom
-  const isProbability = unit === 'probability'
-  const isHealth = unit === 'health'
-  const isPercentage = isProbability || isHealth
-  const scaleValues = values.map((point) => ({
-    ...point,
-    value: isProbability ? point.value * 100 : point.value,
-  }))
-  const minValue = Math.min(...scaleValues.map((point) => point.value))
-  const maxValue = Math.max(...scaleValues.map((point) => point.value))
+  const measuredStats = actualValues.map((point) => point.value)
+  const plottedValues = [
+    ...measuredStats,
+    ...futureValues.map((point) => point.value),
+  ].map((value) => (isProbability ? value * 100 : value))
+  const minValue = Math.min(...plottedValues)
+  const maxValue = Math.max(...plottedValues)
   const span = maxValue - minValue || Math.max(Math.abs(maxValue) * 0.05, 1)
-  const scaleMin = isPercentage ? 0 : minValue - span * 0.05
+  const paddedMinimum = minValue - span * 0.05
+  const scaleMin = isPercentage
+    ? 0
+    : isRul && minValue >= 0
+      ? Math.max(0, paddedMinimum)
+      : paddedMinimum
   const scaleMax = isPercentage ? 100 : maxValue + span * 0.05
   const scaleRange = scaleMax - scaleMin
-  const firstTime = Date.parse(values[0].timestamp)
-  const lastTime = Date.parse(values[values.length - 1].timestamp)
+  const firstTime = timeDomain.start
+  const lastTime = timeDomain.end
   const timeSpan = lastTime - firstTime || 1
-  const path = scaleValues.map((point, index) => {
-    const x = margin.left + ((Date.parse(point.timestamp) - firstTime) / timeSpan) * plotWidth
-    const y = margin.top + ((scaleMax - point.value) / scaleRange) * plotHeight
-    return `${index === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`
-  }).join(' ')
-
+  const includeCalendarDate = timeSpan >= 24 * 60 * 60 * 1000
+    || timeRangeCrossesLocalDate(firstTime, lastTime)
+  const xFor = (timestamp: string) => (
+    margin.left + ((Date.parse(timestamp) - firstTime) / timeSpan) * plotWidth
+  )
+  const yFor = (value: number) => (
+    margin.top + ((scaleMax - value) / scaleRange) * plotHeight
+  )
+  const makeLinePath = (segments: Array<Array<{ timestamp: string; value: number }>>) => (
+    segments.map((segment) => segment.map((point, index) => (
+      `${index === 0 ? 'M' : 'L'} ${xFor(point.timestamp).toFixed(1)} ${yFor(
+        isProbability ? point.value * 100 : point.value,
+      ).toFixed(1)}`
+    )).join(' ')).join(' ')
+  )
+  const linePath = makeLinePath(actualSegments)
+  const latestObserved = actualValues.at(-1) ?? null
+  const latestForecast = futureValues.at(-1) ?? null
+  const forecastLineSegments = forecastSegments
+  const forecastLinePath = makeLinePath(forecastLineSegments)
+  const low = measuredStats.length > 0 ? Math.min(...measuredStats) : null
+  const high = measuredStats.length > 0 ? Math.max(...measuredStats) : null
+  const change = actualValues.length > 0 && latestObserved
+    ? latestObserved.value - actualValues[0].value
+    : null
+  const markerStep = Math.max(1, Math.ceil(actualValues.length / 40))
+  const markerPoints = actualValues.flatMap((point, index) => (
+    index % markerStep === 0 || index === actualValues.length - 1
+      ? [{ point, index }]
+      : []
+  ))
+  const forecastMarkerStep = Math.max(1, Math.ceil(futureValues.length / 40))
+  const forecastMarkerPoints = futureValues.flatMap((point, index) => (
+    index % forecastMarkerStep === 0 || index === futureValues.length - 1
+      ? [{ point, index }]
+      : []
+  ))
+  const dateFormat = new Intl.DateTimeFormat(undefined, {
+    ...(includeCalendarDate ? { month: 'short', day: 'numeric' } : {}),
+    hour: 'numeric',
+    minute: '2-digit',
+  })
+  const preciseDateFormat = new Intl.DateTimeFormat(undefined, {
+    ...(includeCalendarDate ? { month: 'short', day: 'numeric' } : {}),
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  })
+  const tickFractions = [0, 0.25, 0.5, 0.75, 1]
+  const hasForecast = futureValues.length > 0
+  const forecastExpired = forecastExpected && forecastInput.length > 0 && !hasForecast
+  const xNow = xFor(new Date(timeWindow.end).toISOString())
+  const actualSeriesLabel = isProbability || isHealth || isRul ? 'estimates' : 'observed'
+  const actualPointLabel = actualSeriesLabel === 'observed' ? 'Observed' : 'Estimate'
+  const currentLabel = forecastExpected
+    ? 'Current reading'
+    : isRul || isProbability
+      ? 'Latest estimate'
+      : 'Current reading'
   return (
-    <article className="live-chart-card">
-      <h4>{title}</h4>
-      {description && <p className="live-chart-description">{description}</p>}
+    <article
+      className="live-chart-card"
+      data-chart-tone={tone}
+      data-has-forecast={forecastExpected}
+    >
+      <header className="live-chart-header">
+        <div>
+          <div className="live-chart-title-row">
+            <h4>{title}</h4>
+            {badge && <span className="live-chart-method-badge">{badge}</span>}
+          </div>
+          {description && <p className="live-chart-description">{description}</p>}
+        </div>
+        <span className="live-chart-observation-count">
+          {actualValues.length.toLocaleString()} <span>{actualSeriesLabel}</span>
+          {forecastExpected && (
+            <>
+              {' · '}
+              {hasForecast
+                ? <>{futureValues.length.toLocaleString()} <span>forecast</span></>
+                : <span>{forecastExpired ? 'forecast expired' : 'forecast unavailable'}</span>}
+            </>
+          )}
+        </span>
+      </header>
+      {forecastExpected && (
+        <div className="live-chart-legend" aria-label="Chart series legend">
+          <span><i className="live-chart-legend-observed" />Observed</span>
+          <span><i className="live-chart-legend-forecast" />Forecast</span>
+          <span><i className="live-chart-legend-now" />Now</span>
+        </div>
+      )}
+      <div className="live-chart-stat-grid" aria-label={`${title} summary`}>
+        <div className="live-chart-stat live-chart-stat-latest">
+          <span>{currentLabel}</span>
+          <strong>{latestObserved ? formatValue(latestObserved.value) : 'Unavailable'}</strong>
+          {latestObserved && (
+            <small>{preciseDateFormat.format(new Date(Date.parse(latestObserved.timestamp)))}</small>
+          )}
+        </div>
+        {forecastExpected && (
+          <div className="live-chart-stat live-chart-stat-forecast">
+            <span>Forecast end</span>
+            <strong>
+              {latestForecast
+                ? formatValue(latestForecast.value)
+                : forecastExpired
+                  ? 'Expired'
+                  : 'Unavailable'}
+            </strong>
+            {latestForecast && (
+              <small>{preciseDateFormat.format(new Date(Date.parse(latestForecast.timestamp)))}</small>
+            )}
+          </div>
+        )}
+        <div className="live-chart-stat">
+          <span>{forecastExpected ? 'Observed low' : 'Low'}</span>
+          <strong>{low === null ? 'Unavailable' : formatValue(low)}</strong>
+        </div>
+        <div className="live-chart-stat">
+          <span>{forecastExpected ? 'Observed high' : 'High'}</span>
+          <strong>{high === null ? 'Unavailable' : formatValue(high)}</strong>
+        </div>
+        <div className="live-chart-stat">
+          <span>{forecastExpected ? 'Observed change' : 'Change'}</span>
+          <strong>{change === null ? 'Unavailable' : `${change > 0 ? '+' : ''}${formatValue(change)}`}</strong>
+        </div>
+      </div>
       <div className="live-chart-plot">
         <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${title} over time`}>
-          {[0, 0.5, 1].map((fraction) => {
+          {tickFractions.map((fraction) => {
             const y = margin.top + fraction * plotHeight
             const value = scaleMax - fraction * scaleRange
             return (
               <g key={fraction}>
                 <line className="live-chart-grid-line" x1={margin.left} x2={width - margin.right} y1={y} y2={y} />
                 <text className="live-chart-label" x={margin.left - 7} y={y + 3} textAnchor="end">
-                  {isPercentage ? `${Math.round(value)}%` : value.toFixed(1)}
+                  {isPercentage ? `${Math.round(value)}%` : value.toLocaleString(undefined, { maximumFractionDigits: 2 })}
                 </text>
               </g>
             )
           })}
-          <path className="live-chart-line" d={path} />
-          {scaleValues.map((point) => {
-            const x = margin.left + ((Date.parse(point.timestamp) - firstTime) / timeSpan) * plotWidth
-            const y = margin.top + ((scaleMax - point.value) / scaleRange) * plotHeight
+          {tickFractions.map((fraction) => {
+            const x = margin.left + fraction * plotWidth
+            const timestamp = firstTime + fraction * timeSpan
             return (
-              <circle key={`${point.timestamp}-${point.value}`} className="live-chart-point" cx={x} cy={y} r="3">
+              <g key={fraction}>
+                <line className="live-chart-time-grid-line" x1={x} x2={x} y1={margin.top} y2={height - margin.bottom} />
+                <text
+                  className="live-chart-label"
+                  x={x}
+                  y={height - 12}
+                  textAnchor={fraction === 0 ? 'start' : fraction === 1 ? 'end' : 'middle'}
+                >
+                  {dateFormat.format(new Date(timestamp))}
+                </text>
+              </g>
+            )
+          })}
+          <path className="live-chart-line" d={linePath} />
+          {forecastExpected && (
+            <>
+              <line
+                className="live-chart-now-line"
+                x1={xNow}
+                x2={xNow}
+                y1={margin.top}
+                y2={height - margin.bottom}
+              />
+              <text className="live-chart-now-label" x={xNow + 5} y={margin.top + 12}>NOW</text>
+              <path className="live-chart-forecast-line" d={forecastLinePath} />
+            </>
+          )}
+          {markerPoints.map(({ point, index }) => {
+            const isLatest = index === actualValues.length - 1
+            const x = xFor(point.timestamp)
+            const y = yFor(isProbability ? point.value * 100 : point.value)
+            return (
+              <circle
+                key={`${point.timestamp}-${point.value}-${index}`}
+                className={`live-chart-point${isLatest ? ' live-chart-point-latest' : ''}`}
+                cx={x}
+                cy={y}
+                r={isLatest ? 5 : 3}
+              >
                 <title>
-                  {new Date(point.timestamp).toLocaleString()}: {isPercentage
-                    ? `${point.value.toFixed(1)}%`
-                    : `${point.value.toFixed(2)} ${unit}`}
+                  {actualPointLabel} · {new Date(point.timestamp).toLocaleString()}: {formatValue(point.value)}
                 </title>
               </circle>
             )
           })}
-          <text className="live-chart-label" x={margin.left} y={height - 10}>
-            {new Date(firstTime).toLocaleTimeString()}
-          </text>
-          <text className="live-chart-label" x={width - margin.right} y={height - 10} textAnchor="end">
-            {new Date(lastTime).toLocaleTimeString()}
-          </text>
+          {forecastMarkerPoints.map(({ point, index }) => (
+            <circle
+              key={`forecast-${point.timestamp}-${point.value}-${index}`}
+              className="live-chart-point live-chart-forecast-point"
+              cx={xFor(point.timestamp)}
+              cy={yFor(isProbability ? point.value * 100 : point.value)}
+              r={index === futureValues.length - 1 ? 4.5 : 3}
+            >
+              <title>
+                Forecast · {new Date(point.timestamp).toLocaleString()}: {formatValue(point.value)}
+              </title>
+            </circle>
+          ))}
         </svg>
       </div>
-      <p className="live-chart-unit">
-        {isProbability
-          ? `Failure probability · ${values.length} points`
-          : isHealth
-            ? `Health Index · ${values.length} points`
-            : `${unit} · ${values.length} points`}
-      </p>
+      <footer className="live-chart-footer">
+        <span>
+          {forecastExpected
+            ? `Observed and forecast ${unit} over time`
+            : isProbability
+              ? 'Failure probability'
+              : isHealth
+                ? 'Health Index'
+                : unit} over time
+        </span>
+        <span>{dateFormat.format(new Date(firstTime))} – {dateFormat.format(new Date(lastTime))}</span>
+      </footer>
     </article>
   )
 }
@@ -456,6 +679,9 @@ export default function LiveMonitoring() {
   const [liveReadings, setLiveReadings] = useState<Record<string, Telemetry>>({})
   const [telemetryHistory, setTelemetryHistory] = useState<Record<string, Telemetry[]>>({})
   const [livePredictions, setLivePredictions] = useState<Record<string, Prediction>>({})
+  const [sensorForecastsByMachine, setSensorForecastsByMachine] = useState<
+    Record<string, Record<string, ForecastSnapshot<SensorForecast>>>
+  >({})
   const [alerts, setAlerts] = useState<MachineAlert[]>([])
   const [alertConfig, setAlertConfig] = useState<AlertConfiguration | null>(null)
   const [alertThresholds, setAlertThresholds] = useState({
@@ -478,7 +704,7 @@ export default function LiveMonitoring() {
   const [actionBusy, setActionBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
-  const [now, setNow] = useState(0)
+  const [now, setNow] = useState(() => Date.now())
 
   const refreshStatus = useCallback(async () => {
     const [simulatorStatus, capabilityStatus, schedulerStatus, storageStatus, alertList] = await Promise.all([
@@ -584,6 +810,17 @@ export default function LiveMonitoring() {
           } else if (parsed.type === 'prediction') {
             const prediction = parsed.data as Prediction
             setLivePredictions((previous) => ({ ...previous, [prediction.machine_id]: prediction }))
+            setSensorForecastsByMachine((previous) => {
+              const current = previous[prediction.machine_id] ?? {}
+              const merged = mergeCompletedForecastSnapshots(current, [{
+                predictionTimestamp: prediction.prediction_timestamp,
+                method: prediction.forecasting.method,
+                forecasts: prediction.forecasting.sensor_forecasts,
+              }])
+              return merged === current
+                ? previous
+                : { ...previous, [prediction.machine_id]: merged }
+            })
           } else {
             const alert = parsed.data as MachineAlert
             setAlerts((previous) => [
@@ -634,6 +871,20 @@ export default function LiveMonitoring() {
         setPredictionHistory(history)
         setHealthHistory(health)
         setRollingSummary(sensorHistory.summary)
+        setSensorForecastsByMachine((previous) => {
+          const current = previous[selectedMachineId] ?? {}
+          const merged = mergeCompletedForecastSnapshots(
+            current,
+            history.map((prediction) => ({
+              predictionTimestamp: prediction.prediction_timestamp,
+              method: prediction.forecasting.method,
+              forecasts: prediction.forecasting.sensor_forecasts,
+            })),
+          )
+          return merged === current
+            ? previous
+            : { ...previous, [selectedMachineId]: merged }
+        })
         setTelemetryHistory((previous) => {
           const readings = new Map<string, Telemetry>(
             (previous[selectedMachineId] ?? []).map((item) => [
@@ -677,6 +928,11 @@ export default function LiveMonitoring() {
   const selectedMachine = machines.find((machine) => machine.machine_id === selectedMachineId)
   const scenarioInput = scenarioInputs[selectedMachineId] ?? selectedMachine?.scenario ?? 'normal'
   const latestReading = liveReadings[selectedMachineId] ?? selectedMachine?.latest_reading ?? null
+  const sourceLabel = latestReading?.data_source === 'simulated'
+    ? 'Simulated source'
+    : latestReading
+      ? `Sensor source · ${latestReading.data_source.toUpperCase()}`
+      : 'Source unavailable'
   const operatingLimits = assessMachineOperatingLimits(
     selectedMachine?.equipment_type,
     latestReading?.sensor_values,
@@ -693,47 +949,100 @@ export default function LiveMonitoring() {
   const futureForecastModels = capabilities?.future_failure_forecast?.supported_horizons ?? []
   const primaryForecastModel = futureForecastModels[0]
   const completedSensorForecasts = Object.entries(
-    latestPrediction?.forecasting.sensor_forecasts ?? {},
-  ).filter(([, forecast]) => forecast.status === 'completed')
+    sensorForecastsByMachine[selectedMachineId] ?? {},
+  )
+  const completedSensorForecastByField = new Map(completedSensorForecasts)
+  const primarySensorFields = new Set([
+    'temperature_c',
+    'vibration_mm_s',
+    'pressure_bar',
+    'rotational_speed_rpm',
+    'torque_nm',
+    'current_a',
+  ])
+  const additionalSensorForecasts = completedSensorForecasts.filter(
+    ([sensorName]) => !primarySensorFields.has(sensorName),
+  )
   const cutoff = now - selectedRangeMinutes * 60 * 1000
+  const chartTimeWindow = { start: cutoff, end: now }
+  const sensorGapThresholdMs = 2 * 60 * 1000
+  const predictionGapThresholdMs = Math.max(
+    15_000,
+    (scheduler?.interval_seconds ?? 5) * 3_000,
+  )
+  const simulatorGapThresholdMs = Math.max(
+    15_000,
+    (Number(sensorIntervalInput) || 5) * 3_000,
+  )
   const visibleSummaries = useMemo(
-    () => filterByTimeRange(sensorSummaries, (summary) => summary.interval_end, cutoff),
-    [sensorSummaries, cutoff],
+    () => filterByTimeRange(
+      sensorSummaries,
+      (summary) => summary.interval_end,
+      cutoff,
+      now,
+    ),
+    [sensorSummaries, cutoff, now],
   )
   const visiblePredictions = useMemo(
-    () => filterByTimeRange(predictionHistory, (item) => item.prediction_timestamp, cutoff),
-    [predictionHistory, cutoff],
+    () => filterByTimeRange(
+      predictionHistory,
+      (item) => item.prediction_timestamp,
+      cutoff,
+      now,
+    ),
+    [predictionHistory, cutoff, now],
   )
   const visibleTelemetry = useMemo(
-    () => filterByTimeRange(telemetryHistory[selectedMachineId] ?? [], (item) => item.timestamp, cutoff),
-    [telemetryHistory, selectedMachineId, cutoff],
+    () => filterByTimeRange(
+      telemetryHistory[selectedMachineId] ?? [],
+      (item) => item.timestamp,
+      cutoff,
+      now,
+    ),
+    [telemetryHistory, selectedMachineId, cutoff, now],
   )
 
   const getSensorPoints = (field: keyof SensorValues): TimePoint[] => {
-    const points: TimePoint[] = visibleSummaries.map((summary) => ({
-      timestamp: summary.interval_end,
-      value: summary.sensors[field]?.average ?? null,
-    }))
-    if (latestReading && Date.parse(latestReading.timestamp) >= cutoff) {
-      points.push({
-        timestamp: latestReading.timestamp,
-        value: latestReading.sensor_values[field] ?? null,
-      })
+    const pointsByTimestamp = new Map<number, TimePoint>()
+    visibleSummaries.forEach((summary) => {
+      const point = {
+        timestamp: summary.interval_end,
+        value: summary.sensors[field]?.average ?? null,
+      }
+      pointsByTimestamp.set(Date.parse(point.timestamp), point)
+    })
+    if (
+      latestReading
+      && Date.parse(latestReading.timestamp) >= cutoff
+      && Date.parse(latestReading.timestamp) <= now
+    ) {
+      const timestamp = latestReading.timestamp
+      const timestampKey = Date.parse(timestamp)
+      const value = latestReading.sensor_values[field]
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        if (!pointsByTimestamp.has(timestampKey)) {
+          pointsByTimestamp.set(timestampKey, { timestamp, value: null })
+        }
+      } else {
+        pointsByTimestamp.set(timestampKey, { timestamp, value })
+      }
     }
-    return sortTimePoints(points)
+    return sortTimePoints([...pointsByTimestamp.values()])
   }
 
   const getPredictionPoints = (selector: (item: Prediction) => number | null): TimePoint[] => {
-    const points = visiblePredictions.map((item) => ({
+    const predictions = deduplicateByKey(
+      latestPrediction
+        && Date.parse(latestPrediction.prediction_timestamp) >= cutoff
+        && Date.parse(latestPrediction.prediction_timestamp) <= now
+        ? [...visiblePredictions, latestPrediction]
+        : visiblePredictions,
+      (prediction) => `${prediction.machine_id}:${prediction.prediction_timestamp}`,
+    )
+    const points = predictions.map((item) => ({
       timestamp: item.prediction_timestamp,
       value: selector(item),
     }))
-    if (latestPrediction && Date.parse(latestPrediction.prediction_timestamp) >= cutoff) {
-      points.push({
-        timestamp: latestPrediction.prediction_timestamp,
-        value: selector(latestPrediction),
-      })
-    }
     return sortTimePoints(points)
   }
 
@@ -743,16 +1052,29 @@ export default function LiveMonitoring() {
       ?.probability ?? null)
   )
 
-  const getSensorForecastPoints = (field: keyof SensorValues): TimePoint[] => {
-    const forecast = latestPrediction?.forecasting.sensor_forecasts?.[field]
-    if (forecast?.status !== 'completed') return []
-    return sortTimePoints([
-      ...getSensorPoints(field),
-      ...forecast.forecast.map((point) => ({
-        timestamp: point.timestamp,
-        value: point.value,
-      })),
-    ])
+  const getSensorForecastPoints = (
+    forecast: SensorForecast,
+  ): TimePoint[] => sortTimePoints(forecast.forecast.map((point) => ({
+    timestamp: point.timestamp,
+    value: point.value,
+  })))
+
+  const getSensorForecastChartDetails = (field: keyof SensorValues) => {
+    const snapshot = completedSensorForecastByField.get(field)
+    if (!snapshot) return undefined
+    const { forecast } = snapshot
+    const sensorName = String(field)
+    const unit = forecast.unit ?? latestReading?.units?.[sensorName] ?? ''
+    const forecastTime = new Date(snapshot.predictionTimestamp).toLocaleTimeString()
+    const validationDescription = forecast.validation
+      ? `Chronological holdout MAE ${forecast.validation.mae.toFixed(3)}${unit ? ` ${unit}` : ''} `
+        + `vs persistence ${forecast.validation.persistence_mae.toFixed(3)}${unit ? ` ${unit}` : ''}.`
+      : 'This sensor trend passed chronological validation against persistence.'
+
+    return {
+      forecastPoints: getSensorForecastPoints(forecast),
+      description: `${snapshot.method ?? 'Linear trend'} · Last successful forecast ${forecastTime} · ${validationDescription}`,
+    }
   }
 
   const getSimulationRulPoints = (
@@ -884,9 +1206,19 @@ export default function LiveMonitoring() {
           <h2 id="live-monitoring-title">Live Machine Monitoring</h2>
           <p>Sensor ingestion and advisory predictions run independently. Unsupported model outputs are shown as unavailable.</p>
         </div>
-        <div className={`live-connection ${socketStatus}`} role="status">
-          <span aria-hidden="true" />
-          Dashboard stream: {socketStatus}
+        <div className="live-monitoring-status-group">
+          <div className={`live-connection ${socketStatus}`} role="status">
+            <span aria-hidden="true" />
+            Dashboard stream: {socketStatus}
+          </div>
+          <div
+            className={`live-data-source${latestReading?.data_source === 'simulated' ? ' simulated' : ''}`}
+            role="status"
+            aria-label={`Selected machine data source: ${sourceLabel}`}
+          >
+            <span aria-hidden="true" />
+            {sourceLabel}
+          </div>
         </div>
       </div>
 
@@ -924,7 +1256,7 @@ export default function LiveMonitoring() {
               <span>AI4I type {machine?.machine_type ?? '—'} · {machine?.scenario ?? 'normal'}</span>
               <small>
                 {reading
-                  ? `Last reading ${new Date(reading.timestamp).toLocaleTimeString()} · ${reading.data_source}`
+                  ? `Last reading ${new Date(reading.timestamp).toLocaleTimeString()}`
                   : 'No sensor reading received yet'}
               </small>
               <small className="live-machine-runtime">
@@ -940,13 +1272,148 @@ export default function LiveMonitoring() {
         })}
       </div>
 
+      <div className="live-control-grid">
+        <div className="panel live-controls">
+          <div className="panel-header">
+            <div>
+              <h3>Machine controls</h3>
+              <p className="panel-subtitle">Controls affect the local simulator only.</p>
+            </div>
+            <div className="live-machine-picker">
+              <label htmlFor="live-monitoring-machine">Machine</label>
+              <div className="live-machine-select-shell">
+                <svg className="live-machine-select-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <rect x="3.5" y="3.5" width="13" height="13" rx="2.5" />
+                  <path d="M7 7h6M7 10h6M7 13h3" />
+                </svg>
+                <select
+                  id="live-monitoring-machine"
+                  className="live-machine-select"
+                  value={selectedMachineId}
+                  onChange={(event) => setSelectedMachineId(event.target.value)}
+                >
+                  {MACHINE_IDS.map((machineId) => <option key={machineId} value={machineId}>{machineId}</option>)}
+                </select>
+                <svg className="live-machine-select-chevron" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="m6 8 4 4 4-4" />
+                </svg>
+              </div>
+            </div>
+          </div>
+          <div className="live-button-row">
+            {(['start', 'restart', 'pause', 'resume', 'stop'] as const).map((action) => (
+              <button
+                key={action}
+                type="button"
+                className={action === 'start' ? 'primary-button' : 'secondary-button'}
+                disabled={actionBusy}
+                onClick={() => void simulatorAction(action)}
+              >
+                {action[0].toUpperCase() + action.slice(1)}
+              </button>
+            ))}
+          </div>
+          <div className="live-button-row">
+            <button
+              type="button"
+              className="primary-button"
+              disabled={actionBusy}
+              onClick={() => void simulatorAllAction('start')}
+            >
+              Start all machines
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={actionBusy}
+              onClick={() => void simulatorAllAction('stop')}
+            >
+              Stop all machines
+            </button>
+          </div>
+          <div className="live-form-grid">
+            <label>
+              Scenario
+              <select
+                value={scenarioInput}
+                onChange={(event) => setScenarioInputs((previous) => ({
+                  ...previous,
+                  [selectedMachineId]: event.target.value,
+                }))}
+              >
+                {SCENARIOS.map((scenario) => <option key={scenario} value={scenario}>{scenario.replaceAll('_', ' ')}</option>)}
+              </select>
+            </label>
+            <button className="secondary-button" type="button" disabled={actionBusy} onClick={() => void updateScenario()}>
+              Apply scenario
+            </button>
+            <label>
+              Sensor interval (seconds)
+              <input
+                type="number"
+                min="0.1"
+                max="3600"
+                step="0.1"
+                value={sensorIntervalInput}
+                onChange={(event) => setSensorIntervalInput(event.target.value)}
+              />
+            </label>
+            <button className="secondary-button" type="button" disabled={actionBusy} onClick={() => void updateSensorInterval()}>
+              Update sensor interval
+            </button>
+            <label>
+              Prediction interval (seconds)
+              <input
+                type="number"
+                min="0.1"
+                max="3600"
+                step="0.1"
+                value={predictionIntervalInput}
+                onChange={(event) => setPredictionIntervalInput(event.target.value)}
+              />
+            </label>
+            <button className="secondary-button" type="button" disabled={actionBusy} onClick={() => void updatePredictionInterval()}>
+              Update prediction interval
+            </button>
+          </div>
+        </div>
+
+        <div className="panel live-capability-panel">
+          <div className="panel-header">
+            <div>
+              <h3>Prediction capability</h3>
+              <p className="panel-subtitle">Model-dependent outputs fail closed when no compatible artifact exists.</p>
+            </div>
+          </div>
+          <ul className="live-capability-list">
+            {([
+              ['Failure prediction', capabilities?.failure_prediction],
+              ['Future failure probability', capabilities?.future_failure_forecast],
+              ['Sensor forecasting', capabilities?.forecasting],
+              ['Remaining useful life', capabilities?.rul],
+            ] as const).map(([label, capability]) => (
+              <li key={label}>
+                <span>{label}</span>
+                <strong className={capability?.available ? 'available' : 'unavailable'}>
+                  {capability?.status ?? 'checking'}
+                </strong>
+                <small>{capability?.reason ?? 'Checking model compatibility.'}</small>
+              </li>
+            ))}
+          </ul>
+          <p className="model-safety-note">
+            Predictions are advisory and are not confirmed equipment failures.
+          </p>
+        </div>
+      </div>
+
       <div className="live-readings-panel panel">
         <div className="panel-header">
           <div>
             <h3>{selectedMachineId} sensor readings</h3>
             <p className="panel-subtitle">
               {latestReading
-                ? `${latestReading.operating_status} · ${latestReading.data_source} · ${new Date(latestReading.timestamp).toLocaleString()}`
+                ? `${latestReading.operating_status} · ${new Date(latestReading.timestamp).toLocaleString()}`
                 : 'Start the simulator or connect an approved sensor gateway to receive readings.'}
             </p>
           </div>
@@ -984,10 +1451,18 @@ export default function LiveMonitoring() {
         </div>
         {latestReading?.model_features && (
           <details className="live-model-inputs rolling-analysis">
-            <summary>Model input measurements</summary>
-            <dl className="live-rolling-grid">
+            <summary>
+              <span className="live-model-input-heading">
+                <strong>Model input measurements</strong>
+                <small>Values supplied to the active model</small>
+              </span>
+              <span className="live-model-input-count">
+                {Object.keys(latestReading.model_features).length} features
+              </span>
+            </summary>
+            <dl className="live-model-feature-grid">
               {Object.entries(latestReading.model_features).map(([name, value]) => (
-                <div key={name}>
+                <div className="live-model-feature" key={name}>
                   <dt>{name}</dt>
                   <dd>{typeof value === 'number' ? value.toLocaleString(undefined, { maximumFractionDigits: 3 }) : value}
                     {latestReading.units?.[name] ? ` ${latestReading.units[name]}` : ''}
@@ -998,12 +1473,18 @@ export default function LiveMonitoring() {
           </details>
         )}
         {selectedRollingSummary && (
-          <details className="live-model-inputs">
+          <details className="live-model-inputs rolling-summary">
             <summary>
-              Rolling analysis · {selectedRollingSummary.window_sample_count} of{' '}
-              {selectedRollingSummary.rolling_window_readings} recent readings
+              <span className="live-rolling-heading">
+                <strong>Rolling analysis</strong>
+                <small>Recent sensor trends and value ranges</small>
+              </span>
+              <span className="live-rolling-count">
+                {selectedRollingSummary.window_sample_count} of{' '}
+                {selectedRollingSummary.rolling_window_readings} readings
+              </span>
             </summary>
-            <dl>
+            <dl className="live-rolling-summary-grid">
               {Object.entries(selectedRollingSummary.sensors).map(([fieldName, metric]) => {
                 const label = SENSOR_LABELS[fieldName as keyof SensorValues] ?? fieldName.replaceAll('_', ' ')
                 const unit = latestReading?.units?.[fieldName] ?? ''
@@ -1011,20 +1492,22 @@ export default function LiveMonitoring() {
                   ? '—'
                   : `${metric.trend_per_second.toFixed(4)}${unit ? ` ${unit}` : ''}/s`
                 return (
-                  <div className="live-rolling-item" key={fieldName}>
+                  <div className="live-rolling-summary-item" key={fieldName}>
                     <dt>
                       <span>{label}</span>
                       <small>{metric.trend.replaceAll('_', ' ')}</small>
                     </dt>
                     <dd>
-                      <strong>
-                        {metric.average.toFixed(2)}
-                        {unit ? ` ${unit}` : ''}
-                      </strong>
-                      <span>
-                        {metric.minimum.toFixed(2)}–{metric.maximum.toFixed(2)}
-                        {unit ? ` ${unit}` : ''}
-                      </span>
+                      <div className="live-rolling-stat">
+                        <strong>
+                          {metric.average.toFixed(2)}
+                          {unit ? ` ${unit}` : ''}
+                        </strong>
+                        <span>
+                          {metric.minimum.toFixed(2)}–{metric.maximum.toFixed(2)}
+                          {unit ? ` ${unit}` : ''}
+                        </span>
+                      </div>
                       <small>Rate {rate}</small>
                     </dd>
                   </div>
@@ -1123,15 +1606,17 @@ export default function LiveMonitoring() {
       <div className="live-chart-grid">
         <TimeSeriesChart
           title={primaryForecastModel
-            ? `Future failure probability · within ${primaryForecastModel.horizon} ${primaryForecastModel.unit}`
+            ? 'Future failure probability · within 1 hour'
             : 'Future failure probability'}
           unit="probability"
           points={primaryForecastModel ? getFutureForecastPoints(primaryForecastModel.experiment_id) : []}
+          timeWindow={chartTimeWindow}
+          gapThresholdMs={predictionGapThresholdMs}
           description={primaryForecastModel
-            ? `${primaryForecastModel.algorithm.replaceAll('_', ' ')} model · simulated live failure forecast`
+            ? `${primaryForecastModel.algorithm.replaceAll('_', ' ')} model · failure forecast`
             : 'No validated model is loaded for a future failure forecast.'}
           emptyMessage={primaryForecastModel
-            ? 'Waiting for the next compatible simulator reading to generate a forecast.'
+            ? 'Waiting for the next compatible sensor reading to generate a forecast.'
             : 'No validated future-failure model is loaded.'}
         />
         {futureForecastModels.slice(1).map((forecastModel) => (
@@ -1140,37 +1625,93 @@ export default function LiveMonitoring() {
             title={`Future failure within ${forecastModel.horizon} ${forecastModel.unit} · dataset ${forecastModel.dataset_id}`}
             unit="probability"
             points={getFutureForecastPoints(forecastModel.experiment_id)}
-            description="Simulated live model-estimated chance of a recorded failure event within the displayed horizon."
+            timeWindow={chartTimeWindow}
+            gapThresholdMs={predictionGapThresholdMs}
+            description="Model-estimated chance of a recorded failure event within the displayed horizon."
             emptyMessage="The validated horizon model is loaded, but no compatible completed forecast has been recorded for this range."
           />
         ))}
-        <TimeSeriesChart title="Temperature" unit="°C" points={getSensorPoints('temperature_c')} emptyMessage="No temperature readings in this range." />
-        <TimeSeriesChart title="Vibration" unit="mm/s" points={getSensorPoints('vibration_mm_s')} emptyMessage="No vibration readings in this range." />
-        <TimeSeriesChart title="Pressure" unit="bar" points={getSensorPoints('pressure_bar')} emptyMessage="No pressure readings in this range." />
-        <TimeSeriesChart title="Rotational speed" unit="rpm" points={getSensorPoints('rotational_speed_rpm')} emptyMessage="No speed readings in this range." />
-        <TimeSeriesChart title="Torque" unit="Nm" points={getSensorPoints('torque_nm')} emptyMessage="No torque readings in this range." />
-        <TimeSeriesChart title="Electrical current" unit="A" points={getSensorPoints('current_a')} emptyMessage="No current readings in this range." />
-        {completedSensorForecasts.length > 0
-          ? completedSensorForecasts.map(([sensorName, forecast]) => {
+        <TimeSeriesChart
+          title="Temperature"
+          unit="°C"
+          points={getSensorPoints('temperature_c')}
+          forecastPoints={getSensorForecastChartDetails('temperature_c')?.forecastPoints}
+          gapThresholdMs={sensorGapThresholdMs}
+          timeWindow={chartTimeWindow}
+          description={getSensorForecastChartDetails('temperature_c')?.description}
+          emptyMessage="No temperature readings in this range."
+        />
+        <TimeSeriesChart
+          title="Vibration"
+          unit="mm/s"
+          points={getSensorPoints('vibration_mm_s')}
+          forecastPoints={getSensorForecastChartDetails('vibration_mm_s')?.forecastPoints}
+          gapThresholdMs={sensorGapThresholdMs}
+          timeWindow={chartTimeWindow}
+          description={getSensorForecastChartDetails('vibration_mm_s')?.description}
+          emptyMessage="No vibration readings in this range."
+        />
+        <TimeSeriesChart
+          title="Pressure"
+          unit="bar"
+          points={getSensorPoints('pressure_bar')}
+          forecastPoints={getSensorForecastChartDetails('pressure_bar')?.forecastPoints}
+          gapThresholdMs={sensorGapThresholdMs}
+          timeWindow={chartTimeWindow}
+          description={getSensorForecastChartDetails('pressure_bar')?.description}
+          emptyMessage="No pressure readings in this range."
+        />
+        <TimeSeriesChart
+          title="Rotational speed"
+          unit="rpm"
+          points={getSensorPoints('rotational_speed_rpm')}
+          forecastPoints={getSensorForecastChartDetails('rotational_speed_rpm')?.forecastPoints}
+          gapThresholdMs={sensorGapThresholdMs}
+          timeWindow={chartTimeWindow}
+          description={getSensorForecastChartDetails('rotational_speed_rpm')?.description}
+          emptyMessage="No speed readings in this range."
+        />
+        <TimeSeriesChart
+          title="Torque"
+          unit="Nm"
+          points={getSensorPoints('torque_nm')}
+          forecastPoints={getSensorForecastChartDetails('torque_nm')?.forecastPoints}
+          gapThresholdMs={sensorGapThresholdMs}
+          timeWindow={chartTimeWindow}
+          description={getSensorForecastChartDetails('torque_nm')?.description}
+          emptyMessage="No torque readings in this range."
+        />
+        <TimeSeriesChart
+          title="Electrical current"
+          unit="A"
+          points={getSensorPoints('current_a')}
+          forecastPoints={getSensorForecastChartDetails('current_a')?.forecastPoints}
+          gapThresholdMs={sensorGapThresholdMs}
+          timeWindow={chartTimeWindow}
+          description={getSensorForecastChartDetails('current_a')?.description}
+          emptyMessage="No current readings in this range."
+        />
+        {additionalSensorForecasts.length > 0
+          ? additionalSensorForecasts.map(([sensorName]) => {
             const field = sensorName as keyof SensorValues
             const label = SENSOR_LABELS[field] ?? sensorName.replaceAll('_', ' ')
-            const unit = forecast.unit ?? latestReading?.units?.[sensorName] ?? ''
-            const validationDescription = forecast.validation
-              ? `Chronological holdout MAE ${forecast.validation.mae.toFixed(3)}${unit ? ` ${unit}` : ''} `
-                + `vs persistence ${forecast.validation.persistence_mae.toFixed(3)}${unit ? ` ${unit}` : ''}.`
-              : 'This sensor trend passed chronological validation against persistence.'
+            const forecast = completedSensorForecastByField.get(field)?.forecast
+            const chartDetails = getSensorForecastChartDetails(field)
             return (
               <TimeSeriesChart
                 key={`forecast-${sensorName}`}
-                title={`Projected ${label} · next ${forecast.forecast.length} readings`}
-                unit={unit}
-                points={getSensorForecastPoints(field)}
-                description={`${latestPrediction?.forecasting.method ?? 'Linear trend'} · ${validationDescription}`}
-                emptyMessage={`No forecast values are available for ${label.toLowerCase()}.`}
+                title={label}
+                unit={forecast?.unit ?? latestReading?.units?.[sensorName] ?? ''}
+                points={getSensorPoints(field)}
+                forecastPoints={chartDetails?.forecastPoints}
+                timeWindow={chartTimeWindow}
+                gapThresholdMs={sensorGapThresholdMs}
+                description={chartDetails?.description}
+                emptyMessage={`No ${label.toLowerCase()} readings in this range.`}
               />
             )
           })
-          : (
+          : completedSensorForecasts.length === 0 && (
             <article className="live-chart-card">
               <h4>Future sensor forecast</h4>
               <p className="live-chart-empty">
@@ -1181,149 +1722,28 @@ export default function LiveMonitoring() {
             </article>
           )}
         <TimeSeriesChart
-          title="Anomaly score"
-          unit="score"
-          points={getPredictionPoints((item) => item.anomaly_detection.score)}
-          emptyMessage={capabilities?.anomaly_detection.available
-            ? 'No anomaly history is available.'
-            : 'No compatible streaming anomaly model is available.'}
-        />
-        <TimeSeriesChart
           title="Remaining useful life"
+          badge="Trained ML model"
           unit={latestPrediction?.rul.unit ?? 'unit'}
           points={getPredictionPoints((item) => item.rul.estimate)}
+          timeWindow={chartTimeWindow}
+          gapThresholdMs={predictionGapThresholdMs}
+          description="Trained on generated run-to-failure data; estimates cycles from sensor readings. Advisory and not validated on real equipment."
           emptyMessage={capabilities?.rul.available
             ? 'No validated RUL history is available.'
-            : 'RUL is unsupported without compatible run-to-failure data and asset history.'}
+            : capabilities?.rul.reason
+              ?? 'Generate and validate a compatible run-to-failure RUL model to enable live estimates.'}
         />
         <TimeSeriesChart
           title="Simulator-only remaining life"
+          badge="Simulator heuristic"
           unit="cycles"
           points={getSimulationRulPoints((estimate) => estimate.remaining_useful_life_cycles)}
+          timeWindow={chartTimeWindow}
+          gapThresholdMs={simulatorGapThresholdMs}
+          description="Calculated from simulated wear and scenario state; not a trained model or real-equipment estimate."
           emptyMessage="Only generated for simulator readings; this is not a trained RUL model."
         />
-      </div>
-
-      <div className="live-control-grid">
-        <div className="panel live-controls">
-          <div className="panel-header">
-            <div>
-              <h3>Machine controls</h3>
-              <p className="panel-subtitle">Controls affect the local simulator only.</p>
-            </div>
-            <label>
-              Machine
-              <select value={selectedMachineId} onChange={(event) => setSelectedMachineId(event.target.value)}>
-                {MACHINE_IDS.map((machineId) => <option key={machineId} value={machineId}>{machineId}</option>)}
-              </select>
-            </label>
-          </div>
-          <div className="live-button-row">
-            {(['start', 'restart', 'pause', 'resume', 'stop'] as const).map((action) => (
-              <button
-                key={action}
-                type="button"
-                className={action === 'start' ? 'primary-button' : 'secondary-button'}
-                disabled={actionBusy}
-                onClick={() => void simulatorAction(action)}
-              >
-                {action[0].toUpperCase() + action.slice(1)}
-              </button>
-            ))}
-          </div>
-          <div className="live-button-row">
-            <button
-              type="button"
-              className="primary-button"
-              disabled={actionBusy}
-              onClick={() => void simulatorAllAction('start')}
-            >
-              Start all machines
-            </button>
-            <button
-              type="button"
-              className="secondary-button"
-              disabled={actionBusy}
-              onClick={() => void simulatorAllAction('stop')}
-            >
-              Stop all machines
-            </button>
-          </div>
-          <div className="live-form-grid">
-            <label>
-              Scenario
-              <select
-                value={scenarioInput}
-                onChange={(event) => setScenarioInputs((previous) => ({
-                  ...previous,
-                  [selectedMachineId]: event.target.value,
-                }))}
-              >
-                {SCENARIOS.map((scenario) => <option key={scenario} value={scenario}>{scenario.replaceAll('_', ' ')}</option>)}
-              </select>
-            </label>
-            <button className="secondary-button" type="button" disabled={actionBusy} onClick={() => void updateScenario()}>
-              Apply scenario
-            </button>
-            <label>
-              Sensor interval (seconds)
-              <input
-                type="number"
-                min="0.1"
-                max="3600"
-                step="0.1"
-                value={sensorIntervalInput}
-                onChange={(event) => setSensorIntervalInput(event.target.value)}
-              />
-            </label>
-            <button className="secondary-button" type="button" disabled={actionBusy} onClick={() => void updateSensorInterval()}>
-              Update sensor interval
-            </button>
-            <label>
-              Prediction interval (seconds)
-              <input
-                type="number"
-                min="0.1"
-                max="3600"
-                step="0.1"
-                value={predictionIntervalInput}
-                onChange={(event) => setPredictionIntervalInput(event.target.value)}
-              />
-            </label>
-            <button className="secondary-button" type="button" disabled={actionBusy} onClick={() => void updatePredictionInterval()}>
-              Update prediction interval
-            </button>
-          </div>
-        </div>
-
-        <div className="panel live-capability-panel">
-          <div className="panel-header">
-            <div>
-              <h3>Prediction capability</h3>
-              <p className="panel-subtitle">Model-dependent outputs fail closed when no compatible artifact exists.</p>
-            </div>
-          </div>
-          <ul className="live-capability-list">
-            {([
-              ['Failure prediction', capabilities?.failure_prediction],
-              ['Future failure probability', capabilities?.future_failure_forecast],
-              ['Anomaly detection', capabilities?.anomaly_detection],
-              ['Sensor forecasting', capabilities?.forecasting],
-              ['Remaining useful life', capabilities?.rul],
-            ] as const).map(([label, capability]) => (
-              <li key={label}>
-                <span>{label}</span>
-                <strong className={capability?.available ? 'available' : 'unavailable'}>
-                  {capability?.status ?? 'checking'}
-                </strong>
-                <small>{capability?.reason ?? 'Checking model compatibility.'}</small>
-              </li>
-            ))}
-          </ul>
-          <p className="model-safety-note">
-            Predictions are advisory. A simulated anomaly is not a confirmed machine failure.
-          </p>
-        </div>
       </div>
 
       <div className="live-alert-grid">
@@ -1470,7 +1890,6 @@ export default function LiveMonitoring() {
                     {latestHealth.degradation_trend.replaceAll('_', ' ')}
                   </p>
                   <small>
-                    {latestHealth.data_source === 'simulated' ? 'Simulated' : 'Live'} ·{' '}
                     {latestHealth.reliability.replaceAll('_', ' ')} ·{' '}
                     {latestHealth.baseline_readings} baseline readings
                   </small>

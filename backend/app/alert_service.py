@@ -279,6 +279,15 @@ class AlertService:
         self.configuration = configuration.model_copy(deep=True)
         return self.config()
 
+    async def reset_machines(self, machine_ids: list[str]) -> None:
+        selected_ids = set(machine_ids)
+        async with self._lock:
+            self._post_event_captures = {
+                alert_id: capture
+                for alert_id, capture in self._post_event_captures.items()
+                if capture[0] not in selected_ids
+            }
+
     async def process_telemetry(self, message: TelemetryMessage) -> None:
         async with self._lock:
             event_time = _datetime(message.timestamp)

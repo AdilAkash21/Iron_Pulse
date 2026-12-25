@@ -72,6 +72,11 @@ class SensorProcessor:
     def register_machine(self, machine_id: str) -> None:
         self._machines.setdefault(machine_id, _MachineHistory())
 
+    def reset_machines(self, machine_ids: Iterable[str]) -> None:
+        for machine_id in machine_ids:
+            self._machines[machine_id] = _MachineHistory()
+            self.minute_aggregator.reset_machine(machine_id)
+
     def has_machine(self, machine_id: str) -> bool:
         return machine_id in self._machines
 

@@ -56,6 +56,22 @@ class LivePredictionEventHub:
             for key in sorted(self._latest)
         ]
 
+    def reset_machines(self, machine_ids: list[str]) -> None:
+        selected_ids = set(machine_ids)
+        self._latest = {
+            key: event
+            for key, event in self._latest.items()
+            if event["data"]["machine_id"] not in selected_ids
+        }
+        for subscriber in self._subscribers:
+            queued = []
+            while not subscriber.empty():
+                event = subscriber.get_nowait()
+                if event["data"]["machine_id"] not in selected_ids:
+                    queued.append(event)
+            for event in queued:
+                subscriber.put_nowait(event)
+
     def subscribe(self) -> asyncio.Queue[dict]:
         subscriber: asyncio.Queue[dict] = asyncio.Queue(self._queue_size)
         self._subscribers.add(subscriber)
@@ -126,6 +142,20 @@ class PredictionScheduler:
         if not 0.1 <= interval_seconds <= 3600:
             raise ValueError("interval_seconds must be between 0.1 and 3600")
         self.interval_seconds = interval_seconds
+
+    async def reset_machines(self, machine_ids: list[str]) -> None:
+        for machine_id in machine_ids:
+            lock = self._machine_locks.setdefault(machine_id, asyncio.Lock())
+            async with lock:
+                self._pending_results.pop(machine_id, None)
+                self._last_processed_sequence.pop(machine_id, None)
+                self._machine_status[machine_id] = {
+                    "status": "waiting_for_sensor_data",
+                    "scheduler_state": "idle",
+                    "last_prediction": None,
+                }
+                if self.health_tracker is not None:
+                    self.health_tracker.reset_machine(machine_id)
 
     async def run_once(self) -> dict[str, dict]:
         await asyncio.gather(
@@ -265,24 +295,27 @@ class PredictionScheduler:
                     }
                 try:
                     result["forecasting"] = forecast_sensor_readings(
-                            self.processor.recent_readings(machine_id, limit=30)
+                        self.processor.recent_readings(
+                            machine_id,
+                            limit=30,
+                        )
                     )
                 except (ValueError, FloatingPointError, OverflowError, np.linalg.LinAlgError) as error:
                     logger.exception(
-                            "Streaming sensor forecast failed for machine %s",
-                            machine_id,
-                            extra={
-                                "machine_id": machine_id,
-                                "sequence_number": reading.sequence_number,
-                            },
+                        "Streaming sensor forecast failed for machine %s",
+                        machine_id,
+                        extra={
+                            "machine_id": machine_id,
+                            "sequence_number": reading.sequence_number,
+                        },
                     )
                     result["forecasting"] = {
-                            "available": False,
-                            "status": "error",
-                            "method": "chronological linear trend",
-                            "forecast_steps": 6,
-                            "sensor_forecasts": {},
-                            "reason": f"Sensor forecast failed: {type(error).__name__}.",
+                        "available": False,
+                        "status": "error",
+                        "method": "chronological linear trend",
+                        "forecast_steps": 6,
+                        "sensor_forecasts": {},
+                        "reason": f"Sensor forecast failed: {type(error).__name__}.",
                     }
                 self._pending_results[machine_id] = (
                     reading.sequence_number,

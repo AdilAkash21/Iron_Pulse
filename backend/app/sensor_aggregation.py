@@ -43,6 +43,14 @@ class MinuteSensorAggregator:
             )
         )
 
+    def reset_machine(self, machine_id: str) -> None:
+        self._active.pop(machine_id, None)
+        self._completed = deque(
+            summary
+            for summary in self._completed
+            if summary["machine_id"] != machine_id
+        )
+
     @staticmethod
     def _new_bucket(
         interval_start: datetime,

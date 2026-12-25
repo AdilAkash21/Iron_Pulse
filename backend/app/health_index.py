@@ -240,6 +240,10 @@ class HealthIndexTracker:
                     self._states[machine_id] = self._restore_state(saved)
         return self._states.setdefault(machine_id, _MachineState())
 
+    def reset_machine(self, machine_id: str) -> None:
+        self._states.pop(machine_id, None)
+        self._loaded_machines.discard(machine_id)
+
     @staticmethod
     def _filtered_sensor_values(
         readings: list[TelemetryMessage | dict[str, Any]],

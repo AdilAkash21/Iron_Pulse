@@ -343,10 +343,13 @@ export function filterByTimeRange<T>(
   records: T[],
   getTimestamp: (record: T) => string,
   cutoffMilliseconds: number,
+  endMilliseconds = Number.POSITIVE_INFINITY,
 ): T[] {
   return records.filter((record) => {
     const timestamp = Date.parse(getTimestamp(record))
-    return Number.isFinite(timestamp) && timestamp >= cutoffMilliseconds
+    return Number.isFinite(timestamp)
+      && timestamp >= cutoffMilliseconds
+      && timestamp <= endMilliseconds
   })
 }
 
@@ -354,6 +357,128 @@ export function sortTimePoints(points: TimePoint[]): TimePoint[] {
   return [...points].sort(
     (left, right) => Date.parse(left.timestamp) - Date.parse(right.timestamp),
   )
+}
+
+export function deduplicateByKey<T>(
+  records: T[],
+  getKey: (record: T) => string,
+): T[] {
+  const uniqueRecords = new Map<string, T>()
+  records.forEach((record) => uniqueRecords.set(getKey(record), record))
+  return [...uniqueRecords.values()]
+}
+
+export function splitTimePointsIntoSegments(
+  points: TimePoint[],
+  maximumGapMilliseconds: number,
+): Array<Array<{ timestamp: string; value: number }>> {
+  const orderedPoints = [...points].sort((left, right) => {
+    const leftTime = Date.parse(left.timestamp)
+    const rightTime = Date.parse(right.timestamp)
+    if (!Number.isFinite(leftTime) && !Number.isFinite(rightTime)) return 0
+    if (!Number.isFinite(leftTime)) return 1
+    if (!Number.isFinite(rightTime)) return -1
+    return leftTime - rightTime
+  })
+  const segments: Array<Array<{ timestamp: string; value: number }>> = []
+  let currentSegment: Array<{ timestamp: string; value: number }> = []
+  let previousTimestamp: number | null = null
+  const maxGap = Number.isFinite(maximumGapMilliseconds)
+    ? Math.max(0, maximumGapMilliseconds)
+    : Number.POSITIVE_INFINITY
+
+  const finishSegment = () => {
+    if (currentSegment.length > 0) segments.push(currentSegment)
+    currentSegment = []
+    previousTimestamp = null
+  }
+
+  orderedPoints.forEach((point) => {
+    const timestamp = Date.parse(point.timestamp)
+    if (
+      !Number.isFinite(timestamp)
+      || point.value === null
+      || !Number.isFinite(point.value)
+    ) {
+      finishSegment()
+      return
+    }
+    if (previousTimestamp !== null && timestamp - previousTimestamp > maxGap) {
+      finishSegment()
+    }
+    currentSegment.push({ timestamp: point.timestamp, value: point.value })
+    previousTimestamp = timestamp
+  })
+  finishSegment()
+  return segments
+}
+
+export function getTimeSeriesDomain(
+  points: TimePoint[],
+  rangeStart: number,
+  rangeEnd: number,
+  futurePaddingMs = 0,
+): { start: number; end: number } {
+  const futurePointTimes = points
+    .map((point) => Date.parse(point.timestamp))
+    .filter((timestamp) => Number.isFinite(timestamp) && timestamp > rangeEnd)
+
+  return {
+    start: rangeStart,
+    end: (futurePointTimes.length > 0
+      ? Math.max(rangeEnd, ...futurePointTimes)
+      : rangeEnd) + futurePaddingMs,
+  }
+}
+
+export function timeRangeCrossesLocalDate(startTimestamp: number, endTimestamp: number): boolean {
+  const start = new Date(startTimestamp)
+  const end = new Date(endTimestamp)
+  return start.getFullYear() !== end.getFullYear()
+    || start.getMonth() !== end.getMonth()
+    || start.getDate() !== end.getDate()
+}
+
+export function formatTimeSeriesValue(value: number, unit: string): string {
+  if (unit === 'probability') return `${(value * 100).toFixed(1)}%`
+  if (unit === 'health') return `${value.toFixed(1)}%`
+  const formatted = value.toLocaleString(undefined, { maximumFractionDigits: 2 })
+  return unit && unit !== 'unit' ? `${formatted} ${unit}` : formatted
+}
+
+export type ForecastSnapshot<T> = {
+  forecast: T
+  predictionTimestamp: string
+  method?: string
+}
+
+export function mergeCompletedForecastSnapshots<T extends { status: string }>(
+  previous: Record<string, ForecastSnapshot<T>>,
+  incoming: Array<{
+    predictionTimestamp: string
+    method?: string
+    forecasts?: Record<string, T>
+  }>,
+): Record<string, ForecastSnapshot<T>> {
+  let merged = previous
+  for (const prediction of incoming) {
+    const timestamp = Date.parse(prediction.predictionTimestamp)
+    if (!Number.isFinite(timestamp)) continue
+    const forecasts = prediction.forecasts ?? {}
+    for (const sensorName of Object.keys(forecasts)) {
+      const forecast = forecasts[sensorName]
+      if (!forecast || forecast.status !== 'completed') continue
+      const current = merged[sensorName]
+      if (current && Date.parse(current.predictionTimestamp) >= timestamp) continue
+      if (merged === previous) merged = { ...previous }
+      merged[sensorName] = {
+        forecast,
+        predictionTimestamp: prediction.predictionTimestamp,
+        method: prediction.method,
+      }
+    }
+  }
+  return merged
 }
 
 export function formatBytes(bytes: number): string {

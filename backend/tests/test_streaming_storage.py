@@ -12,9 +12,13 @@ from sqlalchemy.orm import sessionmaker
 from app.database import Base
 from app.models import (
     DatasetRecord,
+    DiagnosticReadingRecord,
     ExperimentRecord,
     MachineHealthRecord,
+    MachineAlertRecord,
     MachineRecord,
+    RawSensorReadingRecord,
+    SensorSummaryRecord,
     StreamingSessionRecord,
     StreamingPredictionRecord,
 )
@@ -421,3 +425,133 @@ def test_minute_summary_persistence_merges_restart_fragments_idempotently(
         20.0
     )
     assert record.valid_measurements == 3
+
+
+def test_clear_machine_history_removes_only_selected_machine_records(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    _, database_engine = _isolated_storage(tmp_path, monkeypatch)
+    db = streaming_storage.SessionLocal()
+    timestamp = datetime.now(timezone.utc)
+    try:
+        db.add_all(
+            [
+                MachineRecord(
+                    machine_id=machine_id,
+                    data_source="simulated",
+                    operating_status="running",
+                    current_run_started_at=timestamp,
+                    cumulative_runtime_seconds=120.0,
+                )
+                for machine_id in ("MACHINE_001", "MACHINE_002")
+            ]
+        )
+        db.add_all(
+            [
+                StreamingSessionRecord(id="session-reset", data_source="simulated"),
+                StreamingSessionRecord(id="session-preserved", data_source="simulated"),
+            ]
+        )
+        db.flush()
+        for machine_id, session_id in (
+            ("MACHINE_001", "session-reset"),
+            ("MACHINE_002", "session-preserved"),
+        ):
+            db.add(
+                SensorSummaryRecord(
+                    machine_id=machine_id,
+                    session_id=session_id,
+                    interval_start=timestamp,
+                    interval_end=timestamp,
+                    valid_measurements=1,
+                    summary_json="{}",
+                )
+            )
+            db.add(
+                StreamingPredictionRecord(
+                    session_id=session_id,
+                    machine_id=machine_id,
+                    sequence_number=1,
+                    prediction_timestamp=timestamp,
+                    data_source="simulated",
+                    prediction_status="completed",
+                    result_json="{}",
+                )
+            )
+            db.add(
+                MachineHealthRecord(
+                    session_id=session_id,
+                    machine_id=machine_id,
+                    sequence_number=1,
+                    observation_timestamp=timestamp,
+                    data_source="simulated",
+                    status="completed",
+                    degradation_trend="stable",
+                    baseline_status="relative_reference",
+                    method="relative_sensor_distance",
+                    model_version="health-v1",
+                    reliability="relative_estimate",
+                    observation_json="{}",
+                    state_json="{}",
+                )
+            )
+            db.add(
+                RawSensorReadingRecord(
+                    machine_id=machine_id,
+                    sequence_number=1,
+                    reading_timestamp=timestamp,
+                    data_source="simulated",
+                    payload_json="{}",
+                    readings_json="{}",
+                )
+            )
+            alert = MachineAlertRecord(
+                machine_id=machine_id,
+                category="test",
+                severity="low",
+                reason="test",
+            )
+            db.add(alert)
+            db.flush()
+            db.add(
+                DiagnosticReadingRecord(
+                    machine_id=machine_id,
+                    alert_id=alert.id,
+                    reason="test",
+                    reading_timestamp=timestamp,
+                    reading_json="{}",
+                )
+            )
+        db.commit()
+    finally:
+        db.close()
+
+    removed = streaming_storage.clear_machine_history(["MACHINE_001"])
+
+    db = streaming_storage.SessionLocal()
+    try:
+        assert db.query(SensorSummaryRecord).filter_by(machine_id="MACHINE_001").count() == 0
+        assert db.query(StreamingPredictionRecord).filter_by(machine_id="MACHINE_001").count() == 0
+        assert db.query(MachineHealthRecord).filter_by(machine_id="MACHINE_001").count() == 0
+        assert db.query(RawSensorReadingRecord).filter_by(machine_id="MACHINE_001").count() == 0
+        assert db.query(MachineAlertRecord).filter_by(machine_id="MACHINE_001").count() == 0
+        assert db.query(DiagnosticReadingRecord).filter_by(machine_id="MACHINE_001").count() == 0
+        other_machine = db.get(MachineRecord, "MACHINE_002")
+        reset_machine = db.get(MachineRecord, "MACHINE_001")
+        assert db.query(SensorSummaryRecord).filter_by(machine_id="MACHINE_002").count() == 1
+        assert other_machine.cumulative_runtime_seconds == 120.0
+        assert reset_machine.cumulative_runtime_seconds == 0.0
+        assert reset_machine.current_run_started_at is None
+    finally:
+        db.close()
+        database_engine.dispose()
+
+    assert removed == {
+        "diagnostic_readings": 1,
+        "machine_alerts": 1,
+        "raw_sensor_readings": 1,
+        "sensor_summaries": 1,
+        "streaming_predictions": 1,
+        "machine_health": 1,
+    }

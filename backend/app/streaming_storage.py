@@ -28,6 +28,7 @@ from app.models import (
     MachineHealthRecord,
     MachineAlertRecord,
     MachineRecord,
+    RawSensorReadingRecord,
     PredictionRecord,
     SensorSummaryRecord,
     StreamingPredictionRecord,
@@ -196,6 +197,53 @@ def get_machine_runtime_status(machine_ids: list[str]) -> dict[str, dict]:
             }
             for record in records
         }
+    finally:
+        db.close()
+
+
+def clear_machine_history(machine_ids: list[str]) -> dict[str, int]:
+    selected_ids = tuple(dict.fromkeys(machine_ids))
+    if not selected_ids:
+        raise ValueError("At least one machine ID is required.")
+
+    db = SessionLocal()
+    now = datetime.now(timezone.utc)
+    try:
+        removed = {
+            "diagnostic_readings": db.query(DiagnosticReadingRecord)
+            .filter(DiagnosticReadingRecord.machine_id.in_(selected_ids))
+            .delete(synchronize_session=False),
+            "machine_alerts": db.query(MachineAlertRecord)
+            .filter(MachineAlertRecord.machine_id.in_(selected_ids))
+            .delete(synchronize_session=False),
+            "raw_sensor_readings": db.query(RawSensorReadingRecord)
+            .filter(RawSensorReadingRecord.machine_id.in_(selected_ids))
+            .delete(synchronize_session=False),
+            "sensor_summaries": db.query(SensorSummaryRecord)
+            .filter(SensorSummaryRecord.machine_id.in_(selected_ids))
+            .delete(synchronize_session=False),
+            "streaming_predictions": db.query(StreamingPredictionRecord)
+            .filter(StreamingPredictionRecord.machine_id.in_(selected_ids))
+            .delete(synchronize_session=False),
+            "machine_health": db.query(MachineHealthRecord)
+            .filter(MachineHealthRecord.machine_id.in_(selected_ids))
+            .delete(synchronize_session=False),
+        }
+        machine_records = (
+            db.query(MachineRecord)
+            .filter(MachineRecord.machine_id.in_(selected_ids))
+            .all()
+        )
+        for record in machine_records:
+            record.operating_status = "stopped"
+            record.current_run_started_at = None
+            record.cumulative_runtime_seconds = 0.0
+            record.runtime_updated_at = now
+        db.commit()
+        return removed
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
 
@@ -527,30 +575,54 @@ async def run_sensor_storage_worker(
     stop_event: asyncio.Event,
     *,
     interval_seconds: float,
+    coordination_lock: asyncio.Lock | None = None,
 ) -> None:
     shutdown_failures = 0
     last_cleanup = 0.0
     loop = asyncio.get_running_loop()
     while True:
         failed = False
-        for summary in sensor_processor.pending_minute_summaries():
-            try:
-                await asyncio.to_thread(
-                    persist_minute_summary,
-                    summary,
-                    session_id=session_id,
-                )
-            except Exception:
-                failed = True
-                logger.exception(
-                    "Could not persist minute summary for machine %s",
+        if coordination_lock is None:
+            summaries = sensor_processor.pending_minute_summaries()
+            for summary in summaries:
+                try:
+                    await asyncio.to_thread(
+                        persist_minute_summary,
+                        summary,
+                        session_id=session_id,
+                    )
+                except Exception:
+                    failed = True
+                    logger.exception(
+                        "Could not persist minute summary for machine %s",
+                        summary["machine_id"],
+                    )
+                    continue
+                sensor_processor.acknowledge_minute_summary(
                     summary["machine_id"],
+                    datetime.fromisoformat(summary["interval_start"]),
                 )
-                continue
-            sensor_processor.acknowledge_minute_summary(
-                summary["machine_id"],
-                datetime.fromisoformat(summary["interval_start"]),
-            )
+        else:
+            async with coordination_lock:
+                summaries = sensor_processor.pending_minute_summaries()
+                for summary in summaries:
+                    try:
+                        await asyncio.to_thread(
+                            persist_minute_summary,
+                            summary,
+                            session_id=session_id,
+                        )
+                    except Exception:
+                        failed = True
+                        logger.exception(
+                            "Could not persist minute summary for machine %s",
+                            summary["machine_id"],
+                        )
+                        continue
+                    sensor_processor.acknowledge_minute_summary(
+                        summary["machine_id"],
+                        datetime.fromisoformat(summary["interval_start"]),
+                    )
 
         if loop.time() - last_cleanup >= 3600:
             try:

@@ -1,11 +1,18 @@
 import asyncio
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 import pytest
 
+from app import streaming_storage
+from app.database import Base
+from app.models import MachineRecord
+from app.prediction_scheduler import LivePredictionEventHub
+from app.sensor_processing import SensorProcessor
 from app.simulator import (
     AI4I_FEATURE_NAMES,
     MachineSimulator,
@@ -277,6 +284,33 @@ def test_restart_replaces_the_existing_machine_loop_without_duplicates() -> None
     asyncio.run(exercise())
 
 
+def test_reset_recreates_the_machine_from_its_initial_state() -> None:
+    async def exercise() -> None:
+        simulator = SimulatorManager(interval_seconds=0.1, seed=19)
+        await simulator.start("MACHINE_001")
+        await asyncio.sleep(0.12)
+        assert simulator.status("MACHINE_001")["machines"][0]["sequence_number"] > 1
+        simulator.set_scenario("MACHINE_001", "gradual_deterioration")
+
+        await simulator.reset("MACHINE_001")
+        await asyncio.sleep(0.01)
+        machine = simulator.status("MACHINE_001")["machines"][0]
+
+        assert machine["state"] == "running"
+        assert machine["scenario"] == "normal"
+        assert machine["sequence_number"] == 1
+        expected = MachineSimulator(
+            "MACHINE_001",
+            "L",
+            seed=19,
+            equipment_type="Motor",
+        ).next_reading()
+        assert machine["latest_reading"]["sensor_values"] == expected["sensor_values"]
+        await simulator.shutdown()
+
+    asyncio.run(exercise())
+
+
 def test_simulator_api_tracks_current_and_cumulative_runtime(
     tmp_path,
     monkeypatch,
@@ -333,6 +367,75 @@ def test_simulator_api_tracks_current_and_cumulative_runtime(
         stopped_machine = stopped.json()["machines"][0]
         assert stopped_machine["current_run_started_at"] is None
         assert stopped_machine["cumulative_runtime_seconds"] >= paused_total
+
+    database_engine.dispose()
+
+
+def test_simulator_reset_api_resets_all_registered_machines(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    database_engine = create_engine(
+        f"sqlite:///{tmp_path / 'reset.sqlite3'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(database_engine)
+    monkeypatch.setattr(
+        streaming_storage,
+        "SessionLocal",
+        sessionmaker(bind=database_engine),
+    )
+    db = streaming_storage.SessionLocal()
+    try:
+        db.add_all(
+            [
+                MachineRecord(machine_id=machine_id, data_source="simulated")
+                for machine_id in ("MACHINE_001", "MACHINE_002", "MACHINE_003")
+            ]
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    simulator = SimulatorManager(interval_seconds=0.1, seed=23)
+    api = FastAPI()
+    api.include_router(simulator_router)
+    api.state.simulator = simulator
+    api.state.prediction_scheduler = SimpleNamespace(
+        reset_machines=AsyncMock(),
+    )
+    api.state.alert_service = SimpleNamespace(
+        reset_machines=AsyncMock(),
+    )
+    api.state.sensor_processor = SensorProcessor(simulator.machine_ids)
+    api.state.streaming_event_hub = LivePredictionEventHub()
+    api.state.sensor_storage_lock = asyncio.Lock()
+
+    with TestClient(api) as client:
+        missing_confirmation = client.post("/api/simulator/reset")
+        assert missing_confirmation.status_code == 422
+
+        response = client.post(
+            "/api/simulator/reset",
+            params={"clear_history": "true"},
+        )
+        assert response.status_code == 200
+        assert all(
+            machine["state"] == "running"
+            and machine["scenario"] == "normal"
+            and machine["sequence_number"] == 0
+            for machine in response.json()["machines"]
+        )
+        api.state.prediction_scheduler.reset_machines.assert_awaited_once_with(
+            list(simulator.machine_ids)
+        )
+        api.state.alert_service.reset_machines.assert_awaited_once_with(
+            list(simulator.machine_ids)
+        )
+        client.post("/api/simulator/stop")
 
     database_engine.dispose()
 

@@ -722,6 +722,10 @@ function OperationsDashboard() {
   const datasetPickerTriggerRef = useRef<HTMLButtonElement>(null)
   const datasetPickerListRef = useRef<HTMLDivElement>(null)
   const datasetOptionRefs = useRef<Array<HTMLDivElement | null>>([])
+  const datasetPickerOptionIndexes = datasets.reduce<number[]>((indexes, dataset, index) => {
+    if (dataset.id !== 53) indexes.push(index)
+    return indexes
+  }, [])
   const [preprocessing, setPreprocessing] = useState<PreprocessingSummary | null>(null)
   const [datasetUnderstanding, setDatasetUnderstanding] = useState<DatasetUnderstanding | null>(null)
   const [datasetUnderstandingLoading, setDatasetUnderstandingLoading] = useState(false)
@@ -1003,7 +1007,10 @@ function OperationsDashboard() {
 
   const openDatasetPicker = () => {
     const selectedIndex = datasets.findIndex((dataset) => dataset.id === selectedDatasetId)
-    setActiveDatasetOptionIndex(Math.max(0, selectedIndex))
+    const activeIndex = datasetPickerOptionIndexes.includes(selectedIndex)
+      ? selectedIndex
+      : datasetPickerOptionIndexes[0] ?? -1
+    setActiveDatasetOptionIndex(activeIndex)
     setDatasetPickerOpen(true)
   }
 
@@ -1023,16 +1030,23 @@ function OperationsDashboard() {
 
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault()
-      const dataset = datasets[activeDatasetOptionIndex]
+      const dataset = datasetPickerOptionIndexes.includes(activeDatasetOptionIndex)
+        ? datasets[activeDatasetOptionIndex]
+        : undefined
       if (dataset) selectDatasetFromPicker(dataset.id)
       return
     }
 
     let nextIndex: number | null = null
-    if (event.key === 'ArrowDown') nextIndex = Math.min(activeDatasetOptionIndex + 1, datasets.length - 1)
-    if (event.key === 'ArrowUp') nextIndex = Math.max(activeDatasetOptionIndex - 1, 0)
-    if (event.key === 'Home') nextIndex = 0
-    if (event.key === 'End') nextIndex = datasets.length - 1
+    const activePosition = datasetPickerOptionIndexes.indexOf(activeDatasetOptionIndex)
+    if (event.key === 'ArrowDown') {
+      nextIndex = datasetPickerOptionIndexes[Math.min(activePosition + 1, datasetPickerOptionIndexes.length - 1)] ?? null
+    }
+    if (event.key === 'ArrowUp') {
+      nextIndex = datasetPickerOptionIndexes[Math.max(activePosition - 1, 0)] ?? null
+    }
+    if (event.key === 'Home') nextIndex = datasetPickerOptionIndexes[0] ?? null
+    if (event.key === 'End') nextIndex = datasetPickerOptionIndexes.at(-1) ?? null
 
     if (nextIndex !== null) {
       event.preventDefault()
@@ -1977,7 +1991,9 @@ function OperationsDashboard() {
                         role="listbox"
                         tabIndex={0}
                         aria-label="Available datasets"
-                        aria-activedescendant={`active-dataset-option-${datasets[activeDatasetOptionIndex]?.id ?? ''}`}
+                        aria-activedescendant={datasetPickerOptionIndexes.includes(activeDatasetOptionIndex)
+                          ? `active-dataset-option-${datasets[activeDatasetOptionIndex].id}`
+                          : undefined}
                         onKeyDown={handleDatasetPickerKeyDown}
                       >
                         {datasets.map((dataset, index) => (

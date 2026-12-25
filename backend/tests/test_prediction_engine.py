@@ -11,6 +11,7 @@ from sklearn.preprocessing import OneHotEncoder
 
 from app.prediction_engine import (
     ModelCandidate,
+    RULModelCandidate,
     StreamingPredictionEngine,
     router as prediction_router,
 )
@@ -67,6 +68,11 @@ def _fit_test_model(path) -> None:
     joblib.dump(model, path)
 
 
+class _ConstantRULModel:
+    def predict(self, frame):
+        return [18.5] * len(frame)
+
+
 def test_missing_compatible_model_is_reported_without_fabricated_values() -> None:
     async def exercise() -> None:
         engine = StreamingPredictionEngine(
@@ -77,6 +83,10 @@ def test_missing_compatible_model_is_reported_without_fabricated_values() -> Non
             forecast_candidate_loader=lambda: (
                 [],
                 "No validated future forecast model is available.",
+            ),
+            rul_candidate_loader=lambda: (
+                None,
+                "No validated simulator RUL model is available.",
             ),
         )
         await engine.refresh()
@@ -98,12 +108,66 @@ def test_missing_compatible_model_is_reported_without_fabricated_values() -> Non
     asyncio.run(exercise())
 
 
+def test_compatible_validated_rul_model_estimates_live_telemetry(tmp_path) -> None:
+    async def exercise() -> None:
+        model_path = tmp_path / "simulated-rul-model.joblib"
+        joblib.dump(_ConstantRULModel(), model_path)
+        candidate = RULModelCandidate(
+            experiment_id=19,
+            dataset_id=11,
+            model_version="simulated-rul-v1",
+            feature_columns=AI4I_FEATURE_NAMES,
+            model_path=model_path,
+            target_unit="cycles",
+            feature_units={
+                "Air temperature": "K",
+                "Process temperature": "K",
+                "Rotational speed": "rpm",
+                "Torque": "Nm",
+                "Tool wear": "min",
+            },
+        )
+        engine = StreamingPredictionEngine(
+            candidate_loader=lambda: (None, "No failure classifier."),
+            forecast_candidate_loader=lambda: ([], "No future forecast."),
+            rul_candidate_loader=lambda: (candidate, ""),
+        )
+        await engine.refresh()
+        reading = TelemetryMessage.model_validate(
+            MachineSimulator("MACHINE_001", "L", seed=45).next_reading()
+        )
+
+        result = await engine.predict(reading)
+
+        assert engine.status()["rul"]["available"] is True
+        assert result["rul"]["status"] == "completed"
+        assert result["rul"]["estimate"] == 18.5
+        assert result["rul"]["unit"] == "cycles"
+        assert result["rul"]["experiment_id"] == 19
+        assert result["rul"]["advisory"] is True
+
+        generic_payload = reading.model_dump(mode="python")
+        generic_payload["model_schema"] = "generic_industrial"
+        generic_payload["units"] = {}
+        generic_reading = TelemetryMessage.model_validate(generic_payload)
+        generic_result = await engine.predict(generic_reading)
+        assert generic_result["rul"]["status"] == "unsupported"
+        assert generic_result["rul"]["estimate"] is None
+        assert "units" in generic_result["rul"]["reason"]
+
+    asyncio.run(exercise())
+
+
 def test_compatible_existing_model_uses_ai4i_features_and_emits_advisory_probability(tmp_path) -> None:
     async def exercise() -> None:
         model_path = tmp_path / "ai4i-test-model.joblib"
         _fit_test_model(model_path)
         engine = StreamingPredictionEngine(
-            candidate_loader=lambda: (_candidate(model_path), "")
+            candidate_loader=lambda: (_candidate(model_path), ""),
+            rul_candidate_loader=lambda: (
+                None,
+                "No validated simulator RUL model is available.",
+            ),
         )
         await engine.refresh()
         reading = TelemetryMessage.model_validate(

@@ -110,7 +110,10 @@ from app.services import (
     train_rul_model,
     upload_dataset,
 )
-from app.simulator_training import train_simulator_future_failure_forecast
+from app.simulator_training import (
+    generate_simulator_rul_training_dataset,
+    train_simulator_future_failure_forecast,
+)
 from app.training_records import ensure_legacy_training_records, run_recorded_training
 
 TRAINING_DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -234,6 +237,8 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     application.state.alert_service = alert_service
     application.state.streaming_session_id = streaming_session_id
     application.state.mqtt_bridge = mqtt_bridge
+    sensor_storage_lock = asyncio.Lock()
+    application.state.sensor_storage_lock = sensor_storage_lock
     alert_stop_event = asyncio.Event()
     alert_task = asyncio.create_task(
         run_alert_monitor(alert_service, alert_stop_event),
@@ -246,6 +251,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
             streaming_session_id,
             storage_stop_event,
             interval_seconds=SENSOR_SUMMARY_FLUSH_SECONDS,
+            coordination_lock=sensor_storage_lock,
         ),
         name="streaming-storage-worker",
     )
@@ -300,11 +306,13 @@ def rul_status(dataset_id: int | None = None) -> dict:
 
 
 @app.post("/api/rul/train")
-def train_rul(
+async def train_rul(
     request: RULTrainRequest,
+    http_request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict:
-    return run_recorded_training(
+    result = await asyncio.to_thread(
+        run_recorded_training,
         training_job_id=idempotency_key,
         model_type="rul_regression",
         algorithm=request.algorithm,
@@ -315,6 +323,19 @@ def train_rul(
         },
         execute=lambda: train_rul_model(request),
     )
+    prediction_engine = getattr(http_request.app.state, "prediction_engine", None)
+    if prediction_engine is not None:
+        await prediction_engine.refresh()
+    return result
+
+
+@app.post("/api/simulator/rul-training-data/generate")
+async def generate_simulator_rul_training_data(http_request: Request) -> dict:
+    result = await asyncio.to_thread(generate_simulator_rul_training_dataset)
+    prediction_engine = getattr(http_request.app.state, "prediction_engine", None)
+    if prediction_engine is not None:
+        await prediction_engine.refresh()
+    return result
 
 
 @app.post("/api/rul/predict")

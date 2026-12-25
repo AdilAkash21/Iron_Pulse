@@ -118,7 +118,7 @@ def test_scheduler_attaches_machine_specific_sensor_forecasts() -> None:
 
         assert forecast["status"] == "completed"
         assert forecast["sensor_forecasts"]["temperature_c"]["status"] == "completed"
-        assert len(forecast["sensor_forecasts"]["temperature_c"]["forecast"]) == 6
+        assert len(forecast["sensor_forecasts"]["temperature_c"]["forecast"]) == 5
 
     asyncio.run(exercise())
 

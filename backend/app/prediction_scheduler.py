@@ -313,7 +313,7 @@ class PredictionScheduler:
                         "available": False,
                         "status": "error",
                         "method": "chronological linear trend",
-                        "forecast_steps": 6,
+                        "forecast_steps": 5,
                         "sensor_forecasts": {},
                         "reason": f"Sensor forecast failed: {type(error).__name__}.",
                     }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   assessMachineOperatingLimits,
   deduplicateByKey,
+  filterForecastPointsForChart,
   filterByTimeRange,
   formatBytes,
   formatRuntime,
@@ -408,10 +409,26 @@ function TimeSeriesChart({
     .map((segment) => segment.filter((point) => withinRange(point.timestamp)))
     .filter((segment) => segment.length > 0)
   const forecastSegments = splitTimePointsIntoSegments(forecastInput, gapThresholdMs)
-    .map((segment) => segment.filter((point) => Date.parse(point.timestamp) > timeWindow.end))
+    .map((segment) => filterForecastPointsForChart(
+      segment,
+      timeWindow.end,
+      CHART_FUTURE_PADDING_MS,
+    ))
     .filter((segment) => segment.length > 0)
-  const actualValues = actualSegments.flat()
-  const futureValues = forecastSegments.flat()
+  const numericActualSegments = actualSegments
+    .map((segment) => segment.filter(
+      (point): point is { timestamp: string; value: number } =>
+        typeof point.value === 'number' && Number.isFinite(point.value),
+    ))
+    .filter((segment) => segment.length > 0)
+  const numericForecastSegments = forecastSegments
+    .map((segment) => segment.filter(
+      (point): point is { timestamp: string; value: number } =>
+        typeof point.value === 'number' && Number.isFinite(point.value),
+    ))
+    .filter((segment) => segment.length > 0)
+  const actualValues = numericActualSegments.flat()
+  const futureValues = numericForecastSegments.flat()
   const timeDomain = getTimeSeriesDomain(
     [...actualValues, ...futureValues],
     timeWindow.start,
@@ -481,10 +498,10 @@ function TimeSeriesChart({
       ).toFixed(1)}`
     )).join(' ')).join(' ')
   )
-  const linePath = makeLinePath(actualSegments)
+  const linePath = makeLinePath(numericActualSegments)
   const latestObserved = actualValues.at(-1) ?? null
   const latestForecast = futureValues.at(-1) ?? null
-  const forecastLineSegments = forecastSegments
+  const forecastLineSegments = numericForecastSegments
   const forecastLinePath = makeLinePath(forecastLineSegments)
   const low = measuredStats.length > 0 ? Math.min(...measuredStats) : null
   const high = measuredStats.length > 0 ? Math.max(...measuredStats) : null
@@ -516,7 +533,7 @@ function TimeSeriesChart({
   })
   const tickFractions = [0, 0.25, 0.5, 0.75, 1]
   const hasForecast = futureValues.length > 0
-  const forecastExpired = forecastExpected && forecastInput.length > 0 && !hasForecast
+  const forecastAwaitingRefresh = forecastExpected && forecastInput.length > 0 && !hasForecast
   const xNow = xFor(new Date(timeWindow.end).toISOString())
   const actualSeriesLabel = isProbability || isHealth || isRul ? 'estimates' : 'observed'
   const actualPointLabel = actualSeriesLabel === 'observed' ? 'Observed' : 'Estimate'
@@ -546,7 +563,7 @@ function TimeSeriesChart({
               {' · '}
               {hasForecast
                 ? <>{futureValues.length.toLocaleString()} <span>forecast</span></>
-                : <span>{forecastExpired ? 'forecast expired' : 'forecast unavailable'}</span>}
+                : <span>{forecastAwaitingRefresh ? 'awaiting refresh' : 'forecast unavailable'}</span>}
             </>
           )}
         </span>
@@ -572,8 +589,8 @@ function TimeSeriesChart({
             <strong>
               {latestForecast
                 ? formatValue(latestForecast.value)
-                : forecastExpired
-                  ? 'Expired'
+                : forecastAwaitingRefresh
+                  ? 'Awaiting refresh'
                   : 'Unavailable'}
             </strong>
             {latestForecast && (

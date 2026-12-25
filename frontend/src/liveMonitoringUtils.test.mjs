@@ -75,6 +75,24 @@ test('adds future chart padding after the latest forecast point', () => {
   )
 })
 
+test('filters forecast points to the 20-minute future window', () => {
+  const rangeEnd = Date.parse('2026-12-22T19:10:00Z')
+  const points = [
+    { timestamp: '2026-12-22T19:09:30Z', value: 10 },
+    { timestamp: '2026-12-22T19:29:30Z', value: 11 },
+    { timestamp: '2026-12-22T19:31:00Z', value: 12 },
+  ]
+
+  assert.deepEqual(
+    utilities.filterForecastPointsForChart(
+      points,
+      rangeEnd,
+      20 * 60 * 1000,
+    ),
+    [points[1]],
+  )
+})
+
 test('detects when a chart time range crosses the local calendar date', () => {
   const beforeMidnight = new Date(2026, 11, 25, 23, 58).getTime()
   const afterMidnight = new Date(2026, 11, 26, 0, 58).getTime()

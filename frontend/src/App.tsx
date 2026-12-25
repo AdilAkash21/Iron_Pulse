@@ -875,17 +875,14 @@ function OperationsDashboard() {
       || !rulStatus.experiment_id
       || rulStatus.dataset_id !== selectedDatasetId
     ) {
-      setRulHistoricalTail(null)
-      setRulHistoricalTailError(null)
-      setRulHistoricalTailLoading(false)
       return
     }
 
     let cancelled = false
-    setRulHistoricalTail(null)
-    setRulHistoricalTailError(null)
-    setRulHistoricalTailLoading(true)
     const calculateHistoricalTail = async () => {
+      setRulHistoricalTail(null)
+      setRulHistoricalTailError(null)
+      setRulHistoricalTailLoading(true)
       try {
         const response = await apiFetch('/api/rul/predict/dataset-tail', {
           method: 'POST',
@@ -965,26 +962,29 @@ function OperationsDashboard() {
   useEffect(() => {
     if (selectedDatasetId === null) return
     let cancelled = false
-    setDatasetUnderstandingLoading(true)
-    setDatasetUnderstandingError(null)
-    setDatasetConfigurationStatus(null)
-    fetchJson<DatasetUnderstanding>(`/api/datasets/${selectedDatasetId}/analysis`)
-      .then((profile) => {
+    const refreshDatasetUnderstanding = async () => {
+      setDatasetUnderstandingLoading(true)
+      setDatasetUnderstandingError(null)
+      setDatasetConfigurationStatus(null)
+      try {
+        const profile = await fetchJson<DatasetUnderstanding>(
+          `/api/datasets/${selectedDatasetId}/analysis`,
+        )
         if (cancelled) return
         setDatasetUnderstanding(profile)
         setDatasetColumnRoles(profile.column_roles)
         setPositiveClass(profile.capabilities.failure_prediction.positive_class ?? '')
         setNegativeClass(profile.capabilities.failure_prediction.negative_class ?? '')
         setRulUnit(profile.rul_unit ?? '')
-      })
-      .catch((error) => {
+      } catch (error) {
         if (!cancelled) {
           setDatasetUnderstandingError(error instanceof Error ? error.message : 'Dataset analysis failed.')
         }
-      })
-      .finally(() => {
+      } finally {
         if (!cancelled) setDatasetUnderstandingLoading(false)
-      })
+      }
+    }
+    void refreshDatasetUnderstanding()
     return () => {
       cancelled = true
     }

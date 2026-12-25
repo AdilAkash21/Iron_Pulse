@@ -442,6 +442,20 @@ export function getTimeSeriesDomain(
   }
 }
 
+export function filterForecastPointsForChart(
+  points: TimePoint[],
+  rangeEnd: number,
+  futurePaddingMs: number,
+): TimePoint[] {
+  const futureEnd = rangeEnd + futurePaddingMs
+  return points.filter((point) => {
+    const timestamp = Date.parse(point.timestamp)
+    return Number.isFinite(timestamp)
+      && timestamp > rangeEnd
+      && timestamp <= futureEnd
+  })
+}
+
 export function timeRangeCrossesLocalDate(startTimestamp: number, endTimestamp: number): boolean {
   const start = new Date(startTimestamp)
   const end = new Date(endTimestamp)

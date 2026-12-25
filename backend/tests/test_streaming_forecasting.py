@@ -31,7 +31,7 @@ def test_sensor_forecast_uses_a_chronological_holdout_and_future_timestamps() ->
     assert temperature["status"] == "completed"
     assert temperature["validation"]["points"] >= 3
     assert temperature["validation"]["mae"] < temperature["validation"]["persistence_mae"]
-    assert len(temperature["forecast"]) == 6
+    assert len(temperature["forecast"]) == 5
     assert temperature["forecast"][0]["timestamp"] == (
         readings[-1].timestamp + timedelta(seconds=5)
     ).isoformat()

@@ -13,7 +13,7 @@ MIN_HISTORY_POINTS = 10
 MAX_HISTORY_POINTS = 30
 MIN_TRAINING_POINTS = 5
 MIN_VALIDATION_POINTS = 3
-DEFAULT_FORECAST_STEPS = 6
+DEFAULT_FORECAST_STEPS = 5
 
 
 def _fit_line(times: np.ndarray, values: np.ndarray) -> tuple[float, float]:

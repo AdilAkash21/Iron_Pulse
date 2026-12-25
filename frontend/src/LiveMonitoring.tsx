@@ -273,8 +273,17 @@ type StorageStatus = {
   health_history_size_bytes: number
   health_history_records: number
   diagnostic_data_size_bytes: number
+  uploaded_files_size_bytes: number
+  artifacts_size_bytes: number
+  reports_size_bytes: number
+  backups_size_bytes: number
+  drift_feed_size_bytes: number
+  additional_file_storage_size_bytes: number
+  disk_total_bytes: number
+  disk_used_bytes: number
   available_disk_bytes: number
   disk_space_warning: boolean
+  low_disk_warning_threshold_bytes: number
 }
 
 type Capability = {
@@ -1987,7 +1996,7 @@ export default function LiveMonitoring() {
           <div className="panel-header">
             <div>
               <h3 id="live-storage-heading">Storage health</h3>
-              <p className="panel-subtitle">Raw readings are held temporarily; prediction history and minute summaries are retained.</p>
+              <p className="panel-subtitle">Database records and persistent files are reported separately from volume usage.</p>
             </div>
           </div>
           <div className="live-storage-grid">
@@ -1997,12 +2006,27 @@ export default function LiveMonitoring() {
             <span>Prediction history<strong>{formatBytes(storage?.prediction_history_size_bytes ?? NaN)}</strong></span>
             <span>Health history<strong>{formatBytes(storage?.health_history_size_bytes ?? NaN)}</strong></span>
             <span>Diagnostic data<strong>{formatBytes(storage?.diagnostic_data_size_bytes ?? NaN)}</strong></span>
+            <span>Persistent files<strong>{formatBytes(storage?.additional_file_storage_size_bytes ?? NaN)}</strong></span>
+            <span>Volume used<strong>{formatBytes(storage?.disk_used_bytes ?? NaN)}</strong></span>
+            <span>Volume capacity<strong>{formatBytes(storage?.disk_total_bytes ?? NaN)}</strong></span>
             <span>Available disk<strong>{formatBytes(storage?.available_disk_bytes ?? NaN)}</strong></span>
             <span>Saved predictions<strong>{storage?.prediction_history_records ?? '—'}</strong></span>
             <span>Saved health observations<strong>{storage?.health_history_records ?? '—'}</strong></span>
           </div>
+          <details className="live-storage-breakdown">
+            <summary>Persistent file breakdown</summary>
+            <div className="live-storage-grid">
+              <span>Uploads<strong>{formatBytes(storage?.uploaded_files_size_bytes ?? NaN)}</strong></span>
+              <span>Models and artifacts<strong>{formatBytes(storage?.artifacts_size_bytes ?? NaN)}</strong></span>
+              <span>Reports<strong>{formatBytes(storage?.reports_size_bytes ?? NaN)}</strong></span>
+              <span>Backups<strong>{formatBytes(storage?.backups_size_bytes ?? NaN)}</strong></span>
+              <span>Drift feed<strong>{formatBytes(storage?.drift_feed_size_bytes ?? NaN)}</strong></span>
+            </div>
+          </details>
           {storage?.disk_space_warning && (
-            <p className="live-message error" role="alert">Available disk space is below the configured warning threshold.</p>
+            <p className="live-message error" role="alert">
+              Available disk space is below the {formatBytes(storage.low_disk_warning_threshold_bytes)} warning threshold.
+            </p>
           )}
           <button type="button" className="secondary-button" disabled={actionBusy} onClick={() => void createBackup()}>
             Create database backup

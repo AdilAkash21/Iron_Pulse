@@ -17,10 +17,14 @@ from sqlalchemy import func, inspect, text
 from sqlalchemy import exists, or_
 
 from app.core.config import (
+    ARTIFACTS_DIR,
     DATABASE_BACKUP_DIR,
     DATABASE_PATH,
     DIAGNOSTIC_RETENTION_DAYS,
+    DRIFT_FEED_DIR,
     LOW_DISK_SPACE_WARNING_BYTES,
+    REPORTS_DIR,
+    UPLOADED_DATA_DIR,
 )
 from app.database import SessionLocal, engine
 from app.models import (
@@ -859,6 +863,32 @@ def prediction_history_csv() -> str:
         db.close()
 
 
+def _raise_storage_scan_error(error: OSError) -> None:
+    raise error
+
+
+def _directory_size_bytes(directory: Path) -> int:
+    if not directory.exists():
+        return 0
+    if not directory.is_dir():
+        raise NotADirectoryError(f"Storage path is not a directory: {directory}")
+
+    size_bytes = 0
+    for root, _, filenames in os.walk(
+        directory,
+        onerror=_raise_storage_scan_error,
+        followlinks=False,
+    ):
+        for filename in filenames:
+            path = Path(root) / filename
+            try:
+                if not path.is_symlink():
+                    size_bytes += path.stat().st_size
+            except FileNotFoundError:
+                continue
+    return size_bytes
+
+
 def get_storage_status(sensor_processor) -> dict:
     db = SessionLocal()
     try:
@@ -934,6 +964,13 @@ def get_storage_status(sensor_processor) -> dict:
         machine["approximate_buffer_bytes"]
         for machine in buffer_status["machines"]
     )
+    file_storage = {
+        "uploaded_files_size_bytes": _directory_size_bytes(UPLOADED_DATA_DIR),
+        "artifacts_size_bytes": _directory_size_bytes(ARTIFACTS_DIR),
+        "reports_size_bytes": _directory_size_bytes(REPORTS_DIR),
+        "backups_size_bytes": _directory_size_bytes(DATABASE_BACKUP_DIR),
+        "drift_feed_size_bytes": _directory_size_bytes(DRIFT_FEED_DIR),
+    }
     if disk.free <= LOW_DISK_SPACE_WARNING_BYTES:
         logger.warning(
             "Available disk space is below the configured warning threshold",
@@ -954,6 +991,10 @@ def get_storage_status(sensor_processor) -> dict:
         "health_history_size_bytes": health_history_bytes,
         "health_history_records": health_history_count,
         "diagnostic_data_size_bytes": diagnostic_bytes,
+        **file_storage,
+        "additional_file_storage_size_bytes": sum(file_storage.values()),
+        "disk_total_bytes": disk.total,
+        "disk_used_bytes": disk.used,
         "available_disk_bytes": disk.free,
         "disk_space_warning": disk.free <= LOW_DISK_SPACE_WARNING_BYTES,
         "low_disk_warning_threshold_bytes": LOW_DISK_SPACE_WARNING_BYTES,

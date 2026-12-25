@@ -2,6 +2,7 @@ import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -252,6 +253,27 @@ def test_backup_and_restore_preserve_database_snapshot(tmp_path, monkeypatch) ->
 
 def test_storage_status_reports_buffer_and_database_bytes(tmp_path, monkeypatch) -> None:
     database_path, database_engine = _isolated_storage(tmp_path, monkeypatch)
+    monkeypatch.setattr(streaming_storage, "UPLOADED_DATA_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(streaming_storage, "ARTIFACTS_DIR", tmp_path / "artifacts")
+    monkeypatch.setattr(streaming_storage, "REPORTS_DIR", tmp_path / "reports")
+    monkeypatch.setattr(streaming_storage, "DATABASE_BACKUP_DIR", tmp_path / "backups")
+    monkeypatch.setattr(streaming_storage, "DRIFT_FEED_DIR", tmp_path / "drift_feed")
+    for directory, filename, content in (
+        (streaming_storage.UPLOADED_DATA_DIR, "dataset.csv", b"dataset"),
+        (streaming_storage.ARTIFACTS_DIR, "model.bin", b"model artifact"),
+        (streaming_storage.REPORTS_DIR, "report.json", b"report"),
+        (streaming_storage.DATABASE_BACKUP_DIR, "backup.sqlite3", b"backup"),
+        (streaming_storage.DRIFT_FEED_DIR, "feed.jsonl", b"drift"),
+    ):
+        directory.mkdir()
+        (directory / filename).write_bytes(content)
+
+    disk_usage = SimpleNamespace(
+        total=500 * 1024 * 1024,
+        used=331 * 1024 * 1024,
+        free=169 * 1024 * 1024,
+    )
+    monkeypatch.setattr(streaming_storage.shutil, "disk_usage", lambda _: disk_usage)
     processor = SensorProcessor(("MACHINE_001",))
     reading = MachineSimulator("MACHINE_001", "L", seed=73).next_reading()
     processor.process(TelemetryMessage.model_validate(reading))
@@ -262,6 +284,28 @@ def test_storage_status_reports_buffer_and_database_bytes(tmp_path, monkeypatch)
     assert status["raw_buffer_size_bytes"] > 0
     assert status["raw_buffer_readings"] == 1
     assert status["prediction_history_records"] == 0
+    assert status["uploaded_files_size_bytes"] == len(b"dataset")
+    assert status["artifacts_size_bytes"] == len(b"model artifact")
+    assert status["reports_size_bytes"] == len(b"report")
+    assert status["backups_size_bytes"] == len(b"backup")
+    assert status["drift_feed_size_bytes"] == len(b"drift")
+    assert status["additional_file_storage_size_bytes"] == sum(
+        status[key]
+        for key in (
+            "uploaded_files_size_bytes",
+            "artifacts_size_bytes",
+            "reports_size_bytes",
+            "backups_size_bytes",
+            "drift_feed_size_bytes",
+        )
+    )
+    assert status["disk_used_bytes"] + status["available_disk_bytes"] == status["disk_total_bytes"]
+    assert status["disk_space_warning"] is False
+
+    disk_usage.used = 401 * 1024 * 1024
+    disk_usage.free = 99 * 1024 * 1024
+    low_space_status = streaming_storage.get_storage_status(processor)
+    assert low_space_status["disk_space_warning"] is True
     database_engine.dispose()
 
 

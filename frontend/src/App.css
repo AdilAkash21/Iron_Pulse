@@ -4128,6 +4128,22 @@ input, select {
   font-variant-numeric: tabular-nums;
 }
 
+.live-storage-breakdown {
+  margin-bottom: 14px;
+  border-top: 1px solid #94a3b824;
+  color: #8ea2b7;
+  font-size: 0.7rem;
+}
+
+.live-storage-breakdown summary {
+  padding: 9px 0;
+  cursor: pointer;
+}
+
+.live-storage-breakdown .live-storage-grid {
+  padding-top: 2px;
+}
+
 .live-alert-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.2fr) minmax(280px, 0.8fr);

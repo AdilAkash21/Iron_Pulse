@@ -89,7 +89,7 @@ test('filters forecast points to the 20-minute future window', () => {
       rangeEnd,
       20 * 60 * 1000,
     ),
-    [points[1]],
+    points.slice(0, 2),
   )
 })
 

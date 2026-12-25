@@ -447,11 +447,12 @@ export function filterForecastPointsForChart(
   rangeEnd: number,
   futurePaddingMs: number,
 ): TimePoint[] {
+  const lowerBound = rangeEnd - futurePaddingMs
   const futureEnd = rangeEnd + futurePaddingMs
   return points.filter((point) => {
     const timestamp = Date.parse(point.timestamp)
     return Number.isFinite(timestamp)
-      && timestamp > rangeEnd
+      && timestamp >= lowerBound
       && timestamp <= futureEnd
   })
 }

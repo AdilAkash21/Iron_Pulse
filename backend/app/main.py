@@ -227,6 +227,8 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         )
         await mqtt_bridge.start()
         simulator.set_publisher(mqtt_bridge.publish_simulated)
+    else:
+        simulator.set_publisher(ingestion.ingest_simulated)
     application.state.simulator = simulator
     application.state.sensor_processor = sensor_processor
     application.state.telemetry_ingestion = ingestion

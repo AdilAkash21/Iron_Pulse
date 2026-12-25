@@ -179,7 +179,7 @@ class TelemetryIngestionService:
         self,
         payload: dict | TelemetryMessage,
         *,
-        transport: Literal["mqtt", "rest"],
+        transport: Literal["mqtt", "rest", "simulator"],
         expected_machine_id: str | None = None,
     ) -> dict:
         try:
@@ -203,6 +203,11 @@ class TelemetryIngestionService:
             raise IngestionRejected(
                 f"Machine {message.machine_id} is not registered.",
                 status_code=404,
+            )
+        if transport == "simulator" and message.data_source != "simulated":
+            self.record_rejection("simulator transport requires simulated telemetry")
+            raise IngestionRejected(
+                "Simulator ingestion only accepts simulated telemetry."
             )
 
         async with self._lock:
@@ -339,6 +344,13 @@ class TelemetryIngestionService:
                 )
                 result["alert_processing"] = "failed"
         return result
+
+    async def ingest_simulated(self, payload: dict | TelemetryMessage) -> None:
+        result = await self.ingest(payload, transport="simulator")
+        if not result["accepted"]:
+            raise IngestionRejected(
+                f"Simulator telemetry was not accepted: {result['disposition']}."
+            )
 
     def record_rejection(self, reason: str) -> None:
         self._rejected += 1

@@ -7,6 +7,7 @@ import {
   formatRuntime,
   formatTimeSeriesValue,
   getTimeSeriesDomain,
+  isReadingStale,
   mergeCompletedForecastSnapshots,
   sortTimePoints,
   splitTimePointsIntoSegments,
@@ -84,6 +85,11 @@ type Telemetry = {
   model_features?: Record<string, string | number>
   units?: Record<string, string>
   simulation_estimate?: SimulationEstimate | null
+}
+
+type ReadingReceipt = {
+  key: string
+  receivedAt: number
 }
 
 type FutureFailureForecast = {
@@ -677,6 +683,7 @@ export default function LiveMonitoring() {
   const [machines, setMachines] = useState<Machine[]>([])
   const [selectedMachineId, setSelectedMachineId] = useState(MACHINE_IDS[0])
   const [liveReadings, setLiveReadings] = useState<Record<string, Telemetry>>({})
+  const [readingReceipts, setReadingReceipts] = useState<Record<string, ReadingReceipt>>({})
   const [telemetryHistory, setTelemetryHistory] = useState<Record<string, Telemetry[]>>({})
   const [livePredictions, setLivePredictions] = useState<Record<string, Prediction>>({})
   const [sensorForecastsByMachine, setSensorForecastsByMachine] = useState<
@@ -706,6 +713,17 @@ export default function LiveMonitoring() {
   const [notice, setNotice] = useState<string | null>(null)
   const [now, setNow] = useState(() => Date.now())
 
+  const noteReadingReceived = useCallback((reading: Telemetry) => {
+    const key = `${reading.sequence_number}:${reading.timestamp}`
+    setReadingReceipts((previous) => {
+      if (previous[reading.machine_id]?.key === key) return previous
+      return {
+        ...previous,
+        [reading.machine_id]: { key, receivedAt: Date.now() },
+      }
+    })
+  }, [])
+
   const refreshStatus = useCallback(async () => {
     const [simulatorStatus, capabilityStatus, schedulerStatus, storageStatus, alertList] = await Promise.all([
       fetchJson<SimulatorStatus>('/api/simulator/status'),
@@ -715,13 +733,16 @@ export default function LiveMonitoring() {
       fetchJson<MachineAlert[]>('/api/alerts?limit=100'),
     ])
     setMachines(simulatorStatus.machines)
+    for (const machine of simulatorStatus.machines) {
+      if (machine.latest_reading) noteReadingReceived(machine.latest_reading)
+    }
     setSensorIntervalInput(String(simulatorStatus.interval_seconds))
     setCapabilities(capabilityStatus)
     setScheduler(schedulerStatus)
     setPredictionIntervalInput(String(schedulerStatus.interval_seconds))
     setStorage(storageStatus)
     setAlerts(alertList)
-  }, [])
+  }, [noteReadingReceived])
 
   useEffect(() => {
     let active = true
@@ -786,6 +807,7 @@ export default function LiveMonitoring() {
           if (!isLiveEvent(parsed)) throw new Error('Received an invalid live update.')
           if (parsed.type === 'telemetry') {
             const reading = parsed.data as Telemetry
+            noteReadingReceived(reading)
             setLiveReadings((previous) => ({ ...previous, [reading.machine_id]: reading }))
             setTelemetryHistory((previous) => {
               const readings = new Map<string, Telemetry>(
@@ -847,7 +869,7 @@ export default function LiveMonitoring() {
       if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer)
       socket?.close()
     }
-  }, [])
+  }, [noteReadingReceived])
 
   useEffect(() => {
     let active = true
@@ -910,7 +932,10 @@ export default function LiveMonitoring() {
           }))
         }
         const latest = sensorHistory.readings.at(-1)
-        if (latest) setLiveReadings((previous) => ({ ...previous, [selectedMachineId]: latest }))
+        if (latest) {
+          noteReadingReceived(latest)
+          setLiveReadings((previous) => ({ ...previous, [selectedMachineId]: latest }))
+        }
       } catch (requestError) {
         if (active) setError(requestError instanceof Error ? requestError.message : 'Could not load machine history.')
       } finally {
@@ -923,7 +948,7 @@ export default function LiveMonitoring() {
       active = false
       window.clearInterval(pollingFallback)
     }
-  }, [selectedMachineId])
+  }, [noteReadingReceived, selectedMachineId])
 
   const selectedMachine = machines.find((machine) => machine.machine_id === selectedMachineId)
   const scenarioInput = scenarioInputs[selectedMachineId] ?? selectedMachine?.scenario ?? 'normal'
@@ -1195,7 +1220,11 @@ export default function LiveMonitoring() {
     if (!machine) return 'Unknown'
     const reading = liveReadings[machine.machine_id] ?? machine.latest_reading
     if (!reading) return 'Waiting for data'
-    return now - Date.parse(reading.timestamp) > 30000 ? 'Stale' : machine.state
+    const receipt = readingReceipts[machine.machine_id]
+    const key = `${reading.sequence_number}:${reading.timestamp}`
+    return isReadingStale(receipt?.key === key ? receipt.receivedAt : undefined, now)
+      ? 'Stale'
+      : machine.state
   }
 
   return (
@@ -1277,7 +1306,7 @@ export default function LiveMonitoring() {
           <div className="panel-header">
             <div>
               <h3>Machine controls</h3>
-              <p className="panel-subtitle">Controls affect the local simulator only.</p>
+              <p className="panel-subtitle">Controls affect simulated machines only; they do not control real equipment.</p>
             </div>
             <div className="live-machine-picker">
               <label htmlFor="live-monitoring-machine">Machine</label>

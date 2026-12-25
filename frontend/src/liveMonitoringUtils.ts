@@ -3,6 +3,17 @@ export type TimePoint = {
   value: number | null
 }
 
+export function isReadingStale(
+  receivedAt: number | undefined,
+  now: number,
+  staleAfterMs = 30_000,
+): boolean {
+  return receivedAt === undefined
+    || !Number.isFinite(receivedAt)
+    || !Number.isFinite(now)
+    || now - receivedAt > staleAfterMs
+}
+
 export type LimitSensorValues = Partial<Record<
   | 'temperature_c'
   | 'vibration_mm_s'

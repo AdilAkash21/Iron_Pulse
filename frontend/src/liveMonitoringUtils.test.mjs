@@ -175,6 +175,13 @@ test('formats machine runtime with days and rejects invalid durations', () => {
   assert.equal(utilities.formatRuntime(-1), 'Unavailable')
 })
 
+test('determines reading freshness from local receipt time', () => {
+  assert.equal(utilities.isReadingStale(undefined, 1000), true)
+  assert.equal(utilities.isReadingStale(Number.NaN, 1000), true)
+  assert.equal(utilities.isReadingStale(1000, 31_000), false)
+  assert.equal(utilities.isReadingStale(1000, 31_001), true)
+})
+
 test('assesses motor values against non-overlapping illustrative limit boundaries', () => {
   const profile = utilities.assessMachineOperatingLimits('Electric Motor', {
     temperature_c: 70,

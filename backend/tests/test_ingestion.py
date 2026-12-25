@@ -181,3 +181,41 @@ def test_accepted_telemetry_is_published_to_the_streaming_websocket() -> None:
     assert event["type"] == "telemetry"
     assert event["data"]["machine_id"] == "MACHINE_001"
     assert event["data"]["sequence_number"] == 1
+
+
+def test_simulator_direct_ingestion_publishes_live_telemetry_without_mqtt() -> None:
+    async def exercise() -> None:
+        manager = SimulatorManager(interval_seconds=0.1, seed=101)
+        event_hub = LivePredictionEventHub()
+        ingestion = TelemetryIngestionService(
+            manager.has_machine,
+            telemetry_publisher=event_hub.publish_telemetry,
+        )
+        manager.set_publisher(ingestion.ingest_simulated)
+        subscriber = event_hub.subscribe()
+
+        await manager.start("MACHINE_001")
+        event = await asyncio.wait_for(subscriber.get(), timeout=1)
+        await manager.stop("MACHINE_001")
+
+        assert event["type"] == "telemetry"
+        assert event["data"]["data_source"] == "simulated"
+        assert event["data"]["machine_id"] == "MACHINE_001"
+        assert ingestion.status()["accepted"] >= 1
+
+    asyncio.run(exercise())
+
+
+def test_simulator_ingestion_rejects_non_simulated_telemetry() -> None:
+    async def exercise() -> None:
+        manager = SimulatorManager()
+        ingestion = TelemetryIngestionService(manager.has_machine)
+        reading = MachineSimulator("MACHINE_001", "L", seed=102).next_reading()
+        reading["data_source"] = "rest"
+
+        with pytest.raises(IngestionRejected, match="only accepts simulated telemetry"):
+            await ingestion.ingest_simulated(reading)
+
+        assert ingestion.status()["accepted"] == 0
+
+    asyncio.run(exercise())

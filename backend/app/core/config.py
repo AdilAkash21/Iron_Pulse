@@ -139,7 +139,7 @@ DATABASE_BACKUP_DIR = Path(
     os.environ.get("ML_DATABASE_BACKUP_DIR", str(DATABASE_PATH.parent / "backups"))
 )
 LOW_DISK_SPACE_WARNING_BYTES = int(
-    os.environ.get("ML_LOW_DISK_SPACE_WARNING_BYTES", str(100 * 1024 * 1024))
+    os.environ.get("ML_LOW_DISK_SPACE_WARNING_BYTES", str(50 * 1024 * 1024))
 )
 DIAGNOSTIC_RETENTION_DAYS = int(
     os.environ.get("ML_DIAGNOSTIC_RETENTION_DAYS", "30")

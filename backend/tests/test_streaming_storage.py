@@ -303,7 +303,7 @@ def test_storage_status_reports_buffer_and_database_bytes(tmp_path, monkeypatch)
     assert status["disk_space_warning"] is False
 
     disk_usage.used = 401 * 1024 * 1024
-    disk_usage.free = 99 * 1024 * 1024
+    disk_usage.free = 49 * 1024 * 1024
     low_space_status = streaming_storage.get_storage_status(processor)
     assert low_space_status["disk_space_warning"] is True
     database_engine.dispose()

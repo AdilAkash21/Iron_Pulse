@@ -7,7 +7,6 @@ import {
   formatBytes,
   formatRuntime,
   formatTimeSeriesValue,
-  getTimeSeriesDomain,
   isReadingStale,
   mergeCompletedForecastSnapshots,
   sortTimePoints,
@@ -429,12 +428,10 @@ function TimeSeriesChart({
     .filter((segment) => segment.length > 0)
   const actualValues = numericActualSegments.flat()
   const futureValues = numericForecastSegments.flat()
-  const timeDomain = getTimeSeriesDomain(
-    [...actualValues, ...futureValues],
-    timeWindow.start,
-    timeWindow.end,
-    CHART_FUTURE_PADDING_MS,
-  )
+  const timeDomain = {
+    start: timeWindow.start,
+    end: timeWindow.end + CHART_FUTURE_PADDING_MS,
+  }
 
   const formatValue = (value: number) => formatTimeSeriesValue(value, unit)
 
@@ -979,6 +976,8 @@ export default function LiveMonitoring() {
   const selectedMachine = machines.find((machine) => machine.machine_id === selectedMachineId)
   const scenarioInput = scenarioInputs[selectedMachineId] ?? selectedMachine?.scenario ?? 'normal'
   const latestReading = liveReadings[selectedMachineId] ?? selectedMachine?.latest_reading ?? null
+  const latestReadingTimestamp = latestReading ? Date.parse(latestReading.timestamp) : Number.NaN
+  const chartNow = Number.isFinite(latestReadingTimestamp) ? latestReadingTimestamp : now
   const sourceLabel = latestReading?.data_source === 'simulated'
     ? 'Simulated source'
     : latestReading
@@ -1014,8 +1013,8 @@ export default function LiveMonitoring() {
   const additionalSensorForecasts = completedSensorForecasts.filter(
     ([sensorName]) => !primarySensorFields.has(sensorName),
   )
-  const cutoff = now - selectedRangeMinutes * 60 * 1000
-  const chartTimeWindow = { start: cutoff, end: now }
+  const cutoff = chartNow - selectedRangeMinutes * 60 * 1000
+  const chartTimeWindow = { start: cutoff, end: chartNow }
   const sensorGapThresholdMs = 2 * 60 * 1000
   const predictionGapThresholdMs = Math.max(
     15_000,
@@ -1030,27 +1029,27 @@ export default function LiveMonitoring() {
       sensorSummaries,
       (summary) => summary.interval_end,
       cutoff,
-      now,
+      chartNow,
     ),
-    [sensorSummaries, cutoff, now],
+    [sensorSummaries, cutoff, chartNow],
   )
   const visiblePredictions = useMemo(
     () => filterByTimeRange(
       predictionHistory,
       (item) => item.prediction_timestamp,
       cutoff,
-      now,
+      chartNow,
     ),
-    [predictionHistory, cutoff, now],
+    [predictionHistory, cutoff, chartNow],
   )
   const visibleTelemetry = useMemo(
     () => filterByTimeRange(
       telemetryHistory[selectedMachineId] ?? [],
       (item) => item.timestamp,
       cutoff,
-      now,
+      chartNow,
     ),
-    [telemetryHistory, selectedMachineId, cutoff, now],
+    [telemetryHistory, selectedMachineId, cutoff, chartNow],
   )
 
   const getSensorPoints = (field: keyof SensorValues): TimePoint[] => {
@@ -1065,7 +1064,7 @@ export default function LiveMonitoring() {
     if (
       latestReading
       && Date.parse(latestReading.timestamp) >= cutoff
-      && Date.parse(latestReading.timestamp) <= now
+      && Date.parse(latestReading.timestamp) <= chartNow
     ) {
       const timestamp = latestReading.timestamp
       const timestampKey = Date.parse(timestamp)
@@ -1085,7 +1084,7 @@ export default function LiveMonitoring() {
     const predictions = deduplicateByKey(
       latestPrediction
         && Date.parse(latestPrediction.prediction_timestamp) >= cutoff
-        && Date.parse(latestPrediction.prediction_timestamp) <= now
+        && Date.parse(latestPrediction.prediction_timestamp) <= chartNow
         ? [...visiblePredictions, latestPrediction]
         : visiblePredictions,
       (prediction) => `${prediction.machine_id}:${prediction.prediction_timestamp}`,

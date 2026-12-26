@@ -1,0 +1,17 @@
+.git
+**/__pycache__
+**/.pytest_cache
+**/.venv
+**/venv
+frontend/node_modules
+frontend/dist
+backend/data
+backend/artifacts
+data/ml_platform.db
+data/Uploaded files
+data/drift_feed
+data/training_sets
+data/processed
+data/raw
+data/sample
+Reports

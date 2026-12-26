@@ -33,6 +33,8 @@ ScenarioName = Literal[
 ]
 
 MACHINE_EQUIPMENT_TYPES = ("Motor", "Compressor", "Pump")
+SIMULATED_LIFESPAN_CYCLES = 20_000
+_NORMAL_DETERIORATION_RATE = 1.0 / SIMULATED_LIFESPAN_CYCLES
 _OPERATING_PROFILES = {
     "Pump": {
         "capacity_kw": 22.0,
@@ -54,6 +56,7 @@ _OPERATING_PROFILES = {
         "voltage_v": 400.0,
     },
 }
+_SCENARIO_DETERIORATION_RATE = 0.0015
 
 
 class SensorValues(BaseModel):
@@ -233,6 +236,12 @@ class MachineSimulator:
         self._load_variation = 0.0
         self._tool_wear = 0.0
         self._scenario_steps = 0
+        self._ambient_offset = 0.0
+        self._process_temperature_c = (
+            float(_OPERATING_PROFILES[equipment_type]["temperature_c"])
+            if equipment_type is not None
+            else None
+        )
 
     def set_scenario(self, scenario: ScenarioName) -> None:
         self.scenario = scenario
@@ -255,13 +264,19 @@ class MachineSimulator:
         scenario = self.scenario
 
         if scenario == "gradual_deterioration":
-            self._deterioration = min(1.0, self._deterioration + 0.015)
+            self._deterioration = min(
+                1.0,
+                self._deterioration + _SCENARIO_DETERIORATION_RATE,
+            )
         elif scenario == "recovery":
             self._deterioration = max(0.0, self._deterioration - 0.025)
             if self._deterioration < 1e-9:
                 self._deterioration = 0.0
         elif self.equipment_type is not None and scenario != "failure":
-            self._deterioration = min(1.0, self._deterioration + 0.00005)
+            self._deterioration = min(
+                1.0,
+                self._deterioration + _NORMAL_DETERIORATION_RATE,
+            )
 
         if self.equipment_type is not None:
             return self._next_profile_reading(scenario)
@@ -406,20 +421,39 @@ class MachineSimulator:
         )
         load_increase = load_fraction - base_load
 
-        air_temperature_c = 22.0 + type_index * 1.2 + self._random.uniform(-0.3, 0.3)
+        ambient_temperature_c = 22.0 + type_index * 1.2
+        self._ambient_offset = min(
+            0.75,
+            max(
+                -0.75,
+                self._ambient_offset * 0.98 + self._random.uniform(-0.05, 0.05),
+            ),
+        )
+        air_temperature_c = (
+            ambient_temperature_c
+            + self._ambient_offset
+            + self._random.uniform(-0.1, 0.1)
+        )
         temperature_rise = (
             min(40.0, self._scenario_steps * 1.5)
             if scenario == "temperature_rise"
             else 0.0
         )
-        temperature_c = (
+        target_temperature_c = (
             profile["temperature_c"]
             + self._deterioration * 40.0
             + load_increase * 12.0
             + temperature_rise
             + (8.0 if self.abnormal_behavior else 0.0)
-            + self._random.uniform(-0.6, 0.6)
+            + (air_temperature_c - ambient_temperature_c) * 0.4
         )
+        if self._process_temperature_c is None:
+            self._process_temperature_c = target_temperature_c
+        else:
+            self._process_temperature_c += 0.3 * (
+                target_temperature_c - self._process_temperature_c
+            )
+        temperature_c = self._process_temperature_c + self._random.uniform(-0.2, 0.2)
         vibration_mm_s = (
             1.5
             + self._deterioration * 3.5
@@ -618,17 +652,26 @@ class MachineSimulator:
             ),
         )
         deterioration_rate = (
-            0.015
+            _SCENARIO_DETERIORATION_RATE
             if scenario == "gradual_deterioration"
-            else 0.00005
+            else _NORMAL_DETERIORATION_RATE
         )
         projected_rate = (
             deterioration_rate
             + max(0.0, stress - self._deterioration) * 0.0015
         )
+        projected_cycles = (1.0 - self._deterioration) / projected_rate
+        nearest_cycle = round(projected_cycles)
         remaining_cycles = max(
             1,
-            math.ceil((1.0 - self._deterioration) / projected_rate),
+            nearest_cycle
+            if math.isclose(
+                projected_cycles,
+                nearest_cycle,
+                rel_tol=0.0,
+                abs_tol=1e-6,
+            )
+            else math.ceil(projected_cycles),
         )
         return SimulationEstimate(
             remaining_useful_life_cycles=remaining_cycles,
@@ -780,6 +823,8 @@ class SimulatorManager:
         if not 0.1 <= interval_seconds <= 3600:
             raise ValueError("interval_seconds must be between 0.1 and 3600")
         self.interval_seconds = interval_seconds
+        for state in self._machines.values():
+            state.wake_event.set()
         return self.status()
 
     def status(self, machine_id: str | None = None) -> dict:

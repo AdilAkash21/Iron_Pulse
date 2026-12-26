@@ -16,6 +16,7 @@ from app.sensor_processing import SensorProcessor
 from app.simulator import (
     AI4I_FEATURE_NAMES,
     MachineSimulator,
+    SIMULATED_LIFESPAN_CYCLES,
     SimulatorManager,
     TelemetryMessage,
     router as simulator_router,
@@ -139,6 +140,25 @@ def test_profile_simulation_varies_naturally_within_normal_reference_ranges() ->
     assert all(380 <= sensor["voltage_v"] <= 420 for sensor in sensors)
 
 
+def test_profile_process_temperature_has_thermal_inertia() -> None:
+    simulator = MachineSimulator(
+        "MACHINE_003",
+        "H",
+        seed=113,
+        equipment_type="Motor",
+    )
+    temperatures = [
+        simulator.next_reading()["sensor_values"]["temperature_c"]
+        for _ in range(30)
+    ]
+
+    assert len(set(temperatures)) > 5
+    assert max(
+        abs(current - previous)
+        for previous, current in zip(temperatures, temperatures[1:])
+    ) < 1.0
+
+
 def test_simulated_rul_is_separate_and_scenario_sensitive() -> None:
     simulator = MachineSimulator("MACHINE_001", "L", seed=114, equipment_type="Pump")
     normal = simulator.next_reading()["simulation_estimate"]
@@ -163,6 +183,24 @@ def test_simulated_rul_is_separate_and_scenario_sensitive() -> None:
     assert failure["remaining_useful_life_cycles"] == 0
 
 
+def test_normal_simulator_life_estimate_matches_its_cycle_progression() -> None:
+    simulator = MachineSimulator(
+        "MACHINE_001",
+        "L",
+        seed=116,
+        equipment_type="Motor",
+    )
+
+    for _ in range(100):
+        reading = simulator.next_reading()
+
+    assert reading["sequence_number"] == 100
+    assert (
+        reading["simulation_estimate"]["remaining_useful_life_cycles"]
+        == SIMULATED_LIFESPAN_CYCLES - 100
+    )
+
+
 def test_simulation_estimates_cannot_be_attached_to_real_telemetry() -> None:
     reading = MachineSimulator(
         "MACHINE_001",
@@ -179,7 +217,7 @@ def test_simulation_estimates_cannot_be_attached_to_real_telemetry() -> None:
 def test_profile_simulation_scenarios_cross_the_reference_bands() -> None:
     pump = MachineSimulator("MACHINE_001", "L", seed=91, equipment_type="Pump")
     pump.set_scenario("gradual_deterioration")
-    for _ in range(80):
+    for _ in range(700):
         pump_reading = pump.next_reading()
     assert pump_reading["sensor_values"]["temperature_c"] > 80
     assert pump_reading["sensor_values"]["vibration_mm_s"] > 4.5
@@ -188,7 +226,7 @@ def test_profile_simulation_scenarios_cross_the_reference_bands() -> None:
 
     compressor = MachineSimulator("MACHINE_002", "M", seed=92, equipment_type="Compressor")
     compressor.set_scenario("gradual_deterioration")
-    for _ in range(80):
+    for _ in range(700):
         compressor_reading = compressor.next_reading()
     assert compressor_reading["sensor_values"]["temperature_c"] > 95
     assert compressor_reading["sensor_values"]["pressure_bar"] > 9
@@ -264,6 +302,28 @@ def test_machine_controls_are_independent_and_pause_resume_works() -> None:
         assert after[1]["sequence_number"] > resumed[1]["sequence_number"]
         assert after[2]["sequence_number"] > before_by_id["MACHINE_003"]["sequence_number"]
         await simulator.shutdown()
+
+    asyncio.run(exercise())
+
+
+def test_simulator_interval_update_wakes_the_existing_machine_loop() -> None:
+    async def exercise() -> None:
+        simulator = SimulatorManager(interval_seconds=2.0, seed=29)
+        await simulator.start("MACHINE_001")
+        await asyncio.sleep(0.02)
+        initial_sequence = simulator.status("MACHINE_001")["machines"][0][
+            "sequence_number"
+        ]
+        assert initial_sequence > 0
+
+        simulator.set_interval(0.1)
+        await asyncio.sleep(0.3)
+        updated_sequence = simulator.status("MACHINE_001")["machines"][0][
+            "sequence_number"
+        ]
+
+        await simulator.shutdown()
+        assert updated_sequence > initial_sequence
 
     asyncio.run(exercise())
 

@@ -472,6 +472,27 @@ export function formatTimeSeriesValue(value: number, unit: string): string {
   return unit && unit !== 'unit' ? `${formatted} ${unit}` : formatted
 }
 
+export function convertRulEstimateToHours(
+  estimate: number | null | undefined,
+  unit: string | null | undefined,
+  sampleIntervalSeconds?: number | null,
+): number | null {
+  if (typeof estimate !== 'number' || !Number.isFinite(estimate) || estimate < 0) return null
+  if (unit === 'hours') return estimate
+  if (unit === 'days') return estimate * 24
+  if (unit === 'minutes') return estimate / 60
+  if (unit === 'seconds') return estimate / 3600
+  if (
+    unit === 'cycles'
+    && typeof sampleIntervalSeconds === 'number'
+    && Number.isFinite(sampleIntervalSeconds)
+    && sampleIntervalSeconds > 0
+  ) {
+    return estimate * sampleIntervalSeconds / 3600
+  }
+  return null
+}
+
 export type ForecastSnapshot<T> = {
   forecast: T
   predictionTimestamp: string

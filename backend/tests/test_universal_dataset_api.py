@@ -330,15 +330,16 @@ def test_future_failure_forecast_trains_only_on_confirmed_chronological_targets(
         }]
         capability = client.get("/api/streaming/prediction-capabilities")
         assert capability.status_code == 200, capability.text
-        assert capability.json()["future_failure_forecast"]["available"] is True
-        assert capability.json()["future_failure_forecast"]["supported_horizons"] == [{
-            "horizon": 5.0,
-            "unit": "cycles",
-            "experiment_id": result["experiment_id"],
-            "dataset_id": dataset_id,
-            "algorithm": "logistic_regression",
-            "demo_only": False,
-        }]
+        live_horizons = capability.json()["future_failure_forecast"]["supported_horizons"]
+        assert all(item["dataset_id"] != dataset_id for item in live_horizons)
+        assert all(item["experiment_id"] != result["experiment_id"] for item in live_horizons)
+
+        operations_datasets = client.get("/api/datasets?workflow_scope=operations")
+        live_datasets = client.get("/api/datasets?workflow_scope=live_monitoring")
+        assert operations_datasets.status_code == 200, operations_datasets.text
+        assert live_datasets.status_code == 200, live_datasets.text
+        assert dataset_id in {item["id"] for item in operations_datasets.json()}
+        assert dataset_id not in {item["id"] for item in live_datasets.json()}
     finally:
         _cleanup_dataset(dataset_id)
 
@@ -376,8 +377,124 @@ def test_simulator_training_endpoint_registers_a_validated_live_forecast(
                 "demo_only": False,
             }
         ]
+
+        operations_datasets = client.get("/api/datasets?workflow_scope=operations")
+        assert operations_datasets.status_code == 200, operations_datasets.text
+        assert dataset_id not in {item["id"] for item in operations_datasets.json()}
+
+        rejected = client.post(
+            "/api/failure-forecasts/train",
+            json={
+                "dataset_id": dataset_id,
+                "algorithm": "logistic_regression",
+                "horizons": [30],
+                "horizon_unit": "minutes",
+            },
+        )
+        assert rejected.status_code == 409, rejected.text
     finally:
         _cleanup_dataset(dataset_id)
+
+
+def test_simulator_classifier_training_is_live_scoped_and_quality_gated(
+    client,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("app.simulator_training.UPLOADED_DATA_DIR", tmp_path)
+    response = client.post("/api/simulator/failure-classifier/train")
+    dataset_id = None
+
+    if response.status_code == 422:
+        detail = response.json()["detail"]
+        assert detail["quality_gate"]["passed"] is False
+        db = SessionLocal()
+        try:
+            experiment = (
+                db.query(ExperimentRecord)
+                .filter(ExperimentRecord.id == detail["experiment_id"])
+                .first()
+            )
+            assert experiment is not None
+            assert experiment.status == "quality_gate_failed"
+            dataset_id = experiment.dataset_id
+        finally:
+            db.close()
+        capabilities = client.get("/api/streaming/prediction-capabilities")
+        assert capabilities.status_code == 200, capabilities.text
+        assert capabilities.json()["failure_prediction"]["experiment_id"] is None
+    else:
+        assert response.status_code == 200, response.text
+        result = response.json()
+        dataset_id = result["dataset"]["id"]
+        training = result["training"]
+        assert training["status"] == "completed"
+        assert training["quality_gate"]["passed"] is True
+        assert training["training_data"]["generator_version"] == 2
+
+        capabilities = client.get("/api/streaming/prediction-capabilities")
+        assert capabilities.status_code == 200, capabilities.text
+        assert (
+            capabilities.json()["failure_prediction"]["experiment_id"]
+            == training["experiment_id"]
+        )
+
+    try:
+        assert dataset_id is not None
+        operations_datasets = client.get("/api/datasets?workflow_scope=operations")
+        live_datasets = client.get("/api/datasets?workflow_scope=live_monitoring")
+        assert operations_datasets.status_code == 200, operations_datasets.text
+        assert live_datasets.status_code == 200, live_datasets.text
+        assert dataset_id not in {item["id"] for item in operations_datasets.json()}
+        assert dataset_id in {item["id"] for item in live_datasets.json()}
+    finally:
+        if dataset_id is not None:
+            _cleanup_dataset(dataset_id)
+
+
+def test_simulator_rul_training_is_live_scoped_and_rejected_by_operations_routes(
+    client,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("app.simulator_training.UPLOADED_DATA_DIR", tmp_path)
+    response = client.post("/api/simulator/rul/train")
+    assert response.status_code == 200, response.text
+    result = response.json()
+    dataset_id = result["dataset"]["id"]
+    training = result["training"]
+
+    assert training["status"] == "completed", training
+    assert training["metrics"]["quality_gate_passed"] is True
+
+    operations_datasets = client.get("/api/datasets?workflow_scope=operations")
+    live_datasets = client.get("/api/datasets?workflow_scope=live_monitoring")
+    assert operations_datasets.status_code == 200, operations_datasets.text
+    assert live_datasets.status_code == 200, live_datasets.text
+    assert dataset_id not in {item["id"] for item in operations_datasets.json()}
+    assert dataset_id in {item["id"] for item in live_datasets.json()}
+
+    capabilities = client.get("/api/streaming/prediction-capabilities")
+    assert capabilities.status_code == 200, capabilities.text
+    rul_capability = capabilities.json()["rul"]
+    assert rul_capability["available"] is True
+    assert rul_capability["dataset_id"] == dataset_id
+    assert rul_capability["experiment_id"] == training["experiment_id"]
+
+    rejected = client.post(
+        "/api/rul/train",
+        json={
+            "dataset_id": dataset_id,
+            "asset_column": "Machine_ID",
+            "time_column": "Cycle",
+            "target_column": "RUL_cycles",
+            "target_unit": "cycles",
+            "algorithm": "random_forest_regressor",
+            "test_size": 0.25,
+            "random_state": 42,
+        },
+    )
+    assert rejected.status_code == 409, rejected.text
 
 
 def test_incomplete_failure_target_is_not_trainable(client) -> None:

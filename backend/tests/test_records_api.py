@@ -67,7 +67,16 @@ def _record_by_job_id(client: TestClient, job_id: str) -> dict:
 def test_training_records_are_idempotent_and_permanently_deleted_without_touching_models(
     client: TestClient,
     cleanup: dict,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    class RefreshSpy:
+        refresh_calls = 0
+
+        async def refresh(self) -> None:
+            self.refresh_calls += 1
+
+    refresh_spy = RefreshSpy()
+    monkeypatch.setattr(app.state, "prediction_engine", refresh_spy)
     dataset = next(
         item for item in client.get("/api/datasets").json()
         if item["source"] == "official"
@@ -88,6 +97,7 @@ def test_training_records_are_idempotent_and_permanently_deleted_without_touchin
     assert response.status_code == 200, response.text
     training_result = response.json()
     experiment_id = training_result["experiment_id"]
+    assert refresh_spy.refresh_calls == 1
     cleanup["experiments"].append(experiment_id)
 
     duplicate = client.post(
@@ -169,10 +179,13 @@ def test_failed_training_attempt_is_kept_with_error_details(
         raise HTTPException(status_code=422, detail="Controlled validation failure.")
 
     monkeypatch.setattr(main_module, "train_model", fail_training)
+    operations_datasets = client.get("/api/datasets?workflow_scope=operations")
+    assert operations_datasets.status_code == 200, operations_datasets.text
+    dataset_id = operations_datasets.json()[0]["id"]
     job_id = f"records-failure-{uuid4().hex}"
     response = client.post(
         "/api/train",
-        json={"dataset_id": 987654321, "algorithm": "logistic_regression"},
+        json={"dataset_id": dataset_id, "algorithm": "logistic_regression"},
         headers={"Idempotency-Key": job_id},
     )
     assert response.status_code == 422
@@ -220,11 +233,14 @@ def test_rul_forecast_and_evaluation_routes_create_records(
         }
 
     monkeypatch.setattr(main_module, "train_rul_model", fake_rul_training)
+    operations_datasets = client.get("/api/datasets?workflow_scope=operations")
+    assert operations_datasets.status_code == 200, operations_datasets.text
+    dataset_id = operations_datasets.json()[0]["id"]
     rul_key = f"records-rul-{uuid4().hex}"
     rul_response = client.post(
         "/api/rul/train",
         json={
-            "dataset_id": 123456,
+            "dataset_id": dataset_id,
             "asset_column": "machine_id",
             "time_column": "cycle",
             "target_column": "RUL_cycles",
@@ -244,7 +260,7 @@ def test_rul_forecast_and_evaluation_routes_create_records(
     forecast_response = client.post(
         "/api/failure-forecasts/train",
         json={
-            "dataset_id": 123457,
+            "dataset_id": dataset_id,
             "algorithm": "logistic_regression",
             "horizons": [30],
             "horizon_unit": "cycles",
@@ -271,7 +287,7 @@ def test_rul_forecast_and_evaluation_routes_create_records(
     evaluation_key = f"records-evaluation-{uuid4().hex}"
     evaluation_response = client.post(
         "/api/evaluate",
-        params={"experiment_id": 743, "dataset_id": 123458},
+        params={"experiment_id": 743, "dataset_id": dataset_id},
         headers={"Idempotency-Key": evaluation_key},
     )
     assert evaluation_response.status_code == 200, evaluation_response.text

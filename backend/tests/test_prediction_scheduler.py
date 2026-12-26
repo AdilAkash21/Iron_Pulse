@@ -240,6 +240,40 @@ def test_scheduler_interval_must_be_in_supported_range() -> None:
         PredictionScheduler(_processor(), FakePredictionEngine(), interval_seconds=0)
 
 
+def test_scheduler_interval_update_wakes_the_existing_loop() -> None:
+    async def exercise() -> None:
+        processor = _processor(("MACHINE_001",))
+        scheduler = PredictionScheduler(
+            processor,
+            FakePredictionEngine(),
+            interval_seconds=2.0,
+        )
+        calls = []
+        first_cycle = asyncio.Event()
+        second_cycle = asyncio.Event()
+
+        async def record_cycle() -> dict:
+            calls.append(asyncio.get_running_loop().time())
+            if len(calls) >= 1:
+                first_cycle.set()
+            if len(calls) >= 2:
+                second_cycle.set()
+            return {}
+
+        scheduler.run_once = record_cycle
+        await scheduler.start()
+        try:
+            await asyncio.wait_for(first_cycle.wait(), timeout=1.0)
+            await asyncio.sleep(0.02)
+            scheduler.set_interval(0.1)
+            await asyncio.wait_for(second_cycle.wait(), timeout=0.5)
+            assert len(calls) >= 2
+        finally:
+            await scheduler.stop()
+
+    asyncio.run(exercise())
+
+
 def test_event_hub_drops_old_live_events_for_slow_subscribers() -> None:
     async def exercise() -> None:
         hub = LivePredictionEventHub(queue_size=1)

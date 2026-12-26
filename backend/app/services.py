@@ -73,6 +73,11 @@ from app.core.config import (
 from app.database import SessionLocal, init_db
 from app.models import DatasetRecord, ExperimentRecord, PredictionRecord
 from app.rul import build_rul_target, train_rul_regressor
+from app.workflow_scope import (
+    add_dataset_workflow_scope,
+    get_dataset_workflow_scope,
+    WORKFLOW_SCOPES,
+)
 from app.schemas import (
     DatasetConfigurationRequest,
     FeatureEngineeringMode,
@@ -475,6 +480,7 @@ def register_dataset_file(
     if source == "official" and metadata["task_type"] != "classification":
         raise HTTPException(status_code=422, detail="The official benchmark dataset must contain a verified binary target.")
     fingerprint = _hash_file(dataset_path)
+    scoped_configuration = add_dataset_workflow_scope(configuration, source)
 
     db = SessionLocal()
     try:
@@ -482,6 +488,15 @@ def register_dataset_file(
             db.query(DatasetRecord).filter(DatasetRecord.fingerprint == fingerprint).first()
         )
         if existing:
+            if configuration is None:
+                try:
+                    prior_configuration = json.loads(existing.configuration_json or "{}")
+                except json.JSONDecodeError:
+                    prior_configuration = {}
+                scoped_configuration = add_dataset_workflow_scope(
+                    prior_configuration,
+                    source,
+                )
             if source == "official" or (
                 source in {"sample", "synthetic"} and existing.source != "official"
             ):
@@ -502,8 +517,10 @@ def register_dataset_file(
             existing.missing_value_count = metadata["missing_value_count"]
             existing.duplicate_count = metadata["duplicate_count"]
             existing.columns_json = json.dumps(metadata["columns"])
-            if configuration is not None:
-                existing.configuration_json = json.dumps(configuration, allow_nan=False)
+            existing.configuration_json = json.dumps(
+                scoped_configuration,
+                allow_nan=False,
+            )
             db.commit()
             db.refresh(existing)
             return existing
@@ -526,7 +543,7 @@ def register_dataset_file(
             missing_value_count=metadata["missing_value_count"],
             duplicate_count=metadata["duplicate_count"],
             columns_json=json.dumps(metadata["columns"]),
-            configuration_json=json.dumps(configuration or {}, allow_nan=False),
+            configuration_json=json.dumps(scoped_configuration, allow_nan=False),
             fingerprint=fingerprint,
         )
         db.add(record)
@@ -598,7 +615,9 @@ def _generation_metadata(name: str, source: str) -> str:
     )
 
 
-def list_datasets() -> list[dict[str, Any]]:
+def list_datasets(workflow_scope: str | None = None) -> list[dict[str, Any]]:
+    if workflow_scope is not None and workflow_scope not in WORKFLOW_SCOPES:
+        raise ValueError(f"Unknown dataset workflow scope: {workflow_scope}")
     init_db()
     db = SessionLocal()
     try:
@@ -608,6 +627,12 @@ def list_datasets() -> list[dict[str, Any]]:
             .order_by(DatasetRecord.created_at.desc())
             .all()
         )
+        if workflow_scope is not None:
+            records = [
+                record
+                for record in records
+                if _record_workflow_scope(record) == workflow_scope
+            ]
         source_priority = {"official": 0, "uploaded": 1, "sample": 2, "synthetic": 3}
         records = [record for record in records if Path(record.file_path).is_file()]
         records.sort(key=lambda record: source_priority.get(record.source, 2))
@@ -617,6 +642,7 @@ def list_datasets() -> list[dict[str, Any]]:
                 "name": record.name,
                 "fingerprint": record.fingerprint,
                 "source": record.source,
+                "workflow_scope": _record_workflow_scope(record),
                 "row_count": record.row_count,
                 "feature_count": record.feature_count,
                 "target_column": record.target_column,
@@ -635,6 +661,28 @@ def list_datasets() -> list[dict[str, Any]]:
         ]
     finally:
         db.close()
+
+
+def _record_workflow_scope(record: DatasetRecord) -> str:
+    try:
+        configuration = json.loads(record.configuration_json or "{}")
+    except json.JSONDecodeError:
+        configuration = {}
+    return get_dataset_workflow_scope(configuration, record.source)
+
+
+def require_dataset_workflow_scope(dataset_id: int, expected_scope: str) -> DatasetRecord:
+    dataset = get_dataset_by_id(dataset_id)
+    actual_scope = _record_workflow_scope(dataset)
+    if actual_scope != expected_scope:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Dataset {dataset_id} belongs to the {actual_scope} workflow; "
+                f"this endpoint only accepts {expected_scope} datasets."
+            ),
+        )
+    return dataset
 
 
 def archive_uploaded_dataset(dataset_id: int) -> dict[str, Any]:
@@ -830,6 +878,7 @@ def save_dataset_configuration(
         simulator_training = existing_configuration.get("simulator_training")
         if isinstance(simulator_training, dict):
             configuration["simulator_training"] = simulator_training
+        configuration = add_dataset_workflow_scope(configuration, record.source)
         record.configuration_json = json.dumps(configuration, allow_nan=False)
         if rul_column and rul_usable:
             record.target_column = rul_column

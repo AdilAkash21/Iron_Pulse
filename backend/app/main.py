@@ -56,6 +56,11 @@ from app.schemas import (
     RULTrainRequest,
     TrainRequest,
 )
+from app.workflow_scope import (
+    LIVE_MONITORING_SCOPE,
+    OPERATIONS_SCOPE,
+    WORKFLOW_SCOPES,
+)
 from app.simulator import (
     create_simulator_from_environment,
     router as simulator_router,
@@ -105,6 +110,7 @@ from app.services import (
     predict_rul_dataset,
     predict_rul_dataset_tail,
     recommend_dataset_configuration,
+    require_dataset_workflow_scope,
     refresh_legacy_upload_metadata,
     save_dataset_configuration,
     train_model,
@@ -112,7 +118,9 @@ from app.services import (
     upload_dataset,
 )
 from app.simulator_training import (
+    ensure_simulator_failure_training_dataset,
     generate_simulator_rul_training_dataset,
+    train_simulator_failure_classifier,
     train_simulator_future_failure_forecast,
 )
 from app.training_records import ensure_legacy_training_records, run_recorded_training
@@ -153,11 +161,8 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     prediction_engine = StreamingPredictionEngine()
     await prediction_engine.refresh()
     forecast_status = prediction_engine.status()["future_failure_forecast"]
-    has_live_horizon = any(
-        item["horizon"] == 30.0 and item["unit"] == "minutes"
-        for item in forecast_status["supported_horizons"]
-    )
-    if not has_live_horizon:
+    has_live_forecast_model = bool(forecast_status["supported_horizons"])
+    if not has_live_forecast_model:
         try:
             await asyncio.to_thread(
                 run_recorded_training,
@@ -325,6 +330,7 @@ async def train_rul(
     http_request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict:
+    require_dataset_workflow_scope(request.dataset_id, OPERATIONS_SCOPE)
     result = await asyncio.to_thread(
         run_recorded_training,
         training_job_id=idempotency_key,
@@ -352,28 +358,104 @@ async def generate_simulator_rul_training_data(http_request: Request) -> dict:
     return result
 
 
+@app.post("/api/simulator/failure-classifier/train")
+async def train_simulator_failure_classifier_endpoint(
+    http_request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
+    dataset = await asyncio.to_thread(ensure_simulator_failure_training_dataset)
+    require_dataset_workflow_scope(dataset["id"], LIVE_MONITORING_SCOPE)
+    training_request = TrainRequest(
+        dataset_id=dataset["id"],
+        algorithm="logistic_regression",
+        test_size=0.2,
+        random_state=42,
+    )
+    training = await asyncio.to_thread(
+        run_recorded_training,
+        training_job_id=idempotency_key,
+        model_type="classification",
+        algorithm=training_request.algorithm,
+        dataset_id=dataset["id"],
+        training_config={
+            "source_mode": "simulator_failure_classifier",
+            "workflow_scope": LIVE_MONITORING_SCOPE,
+            "request": training_request.model_dump(mode="json"),
+        },
+        execute=lambda: train_simulator_failure_classifier(
+            dataset["id"],
+            dataset["failure_prevalence"],
+        ),
+    )
+    prediction_engine = getattr(http_request.app.state, "prediction_engine", None)
+    if prediction_engine is not None:
+        await prediction_engine.refresh()
+    return {"dataset": dataset, "training": training}
+
+
+@app.post("/api/simulator/rul/train")
+async def train_simulator_rul(
+    http_request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> dict:
+    dataset = await asyncio.to_thread(generate_simulator_rul_training_dataset)
+    require_dataset_workflow_scope(dataset["id"], LIVE_MONITORING_SCOPE)
+    training_request = RULTrainRequest(
+        dataset_id=dataset["id"],
+        asset_column="Machine_ID",
+        time_column="Cycle",
+        target_column="RUL_cycles",
+        target_unit="cycles",
+        algorithm="random_forest_regressor",
+        test_size=0.25,
+        random_state=42,
+    )
+    result = await asyncio.to_thread(
+        run_recorded_training,
+        training_job_id=idempotency_key,
+        model_type="rul_regression",
+        algorithm=training_request.algorithm,
+        dataset_id=dataset["id"],
+        training_config={
+            "source_mode": "simulator_rul",
+            "workflow_scope": LIVE_MONITORING_SCOPE,
+            "request": training_request.model_dump(mode="json"),
+        },
+        execute=lambda: train_rul_model(training_request),
+    )
+    prediction_engine = getattr(http_request.app.state, "prediction_engine", None)
+    if prediction_engine is not None:
+        await prediction_engine.refresh()
+    return {"dataset": dataset, "training": result}
+
+
 @app.post("/api/rul/predict")
 def predict_rul_endpoint(request: RULPredictionRequest) -> dict:
+    require_dataset_workflow_scope(request.dataset_id, OPERATIONS_SCOPE)
     return predict_rul(request)
 
 
 @app.post("/api/rul/predict/dataset")
 def predict_rul_dataset_endpoint(request: RULDatasetPredictionRequest) -> dict:
+    require_dataset_workflow_scope(request.dataset_id, OPERATIONS_SCOPE)
     return predict_rul_dataset(request)
 
 
 @app.post("/api/rul/predict/dataset-tail")
 def predict_rul_dataset_tail_endpoint(request: RULDatasetPredictionRequest) -> dict:
+    require_dataset_workflow_scope(request.dataset_id, OPERATIONS_SCOPE)
     return predict_rul_dataset_tail(request)
 
 
 @app.get("/api/datasets/{dataset_id}/analysis")
 def dataset_analysis(dataset_id: int) -> dict:
+    require_dataset_workflow_scope(dataset_id, OPERATIONS_SCOPE)
     return analyze_dataset(dataset_id)
 
 
 @app.get("/api/datasets/{dataset_id}/future-failure-forecast/readiness")
 def future_failure_forecast_readiness(dataset_id: int) -> dict:
+    require_dataset_workflow_scope(dataset_id, OPERATIONS_SCOPE)
     return get_future_failure_forecast_readiness(dataset_id)
 
 
@@ -381,6 +463,7 @@ def future_failure_forecast_readiness(dataset_id: int) -> dict:
 def dataset_mapping_recommendation(dataset_id: int, task: str = "rul") -> dict:
     if task not in {"rul", "classification", "future_failure"}:
         raise HTTPException(status_code=422, detail="task must be rul, classification, or future_failure.")
+    require_dataset_workflow_scope(dataset_id, OPERATIONS_SCOPE)
     return recommend_dataset_configuration(dataset_id, task)
 
 
@@ -390,6 +473,7 @@ async def train_future_failure_forecast(
     http_request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict:
+    require_dataset_workflow_scope(payload.dataset_id, OPERATIONS_SCOPE)
     result = await asyncio.to_thread(
         run_recorded_training,
         training_job_id=idempotency_key,
@@ -414,6 +498,7 @@ def future_failure_risk(
     horizon: float = 1,
     horizon_unit: str = "cycles",
 ) -> dict:
+    require_dataset_workflow_scope(dataset_id, OPERATIONS_SCOPE)
     if horizon_unit not in {"cycles", "hours"}:
         raise HTTPException(
             status_code=422,
@@ -432,6 +517,7 @@ async def train_future_failure_forecast_from_rul(
     http_request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict:
+    require_dataset_workflow_scope(payload.dataset_id, OPERATIONS_SCOPE)
     result = await asyncio.to_thread(
         run_recorded_training,
         training_job_id=idempotency_key,
@@ -480,6 +566,7 @@ async def dataset_configuration(
     request: DatasetConfigurationRequest,
     http_request: Request,
 ) -> dict:
+    require_dataset_workflow_scope(dataset_id, OPERATIONS_SCOPE)
     await asyncio.to_thread(save_dataset_configuration, dataset_id, request)
     prediction_engine = getattr(http_request.app.state, "prediction_engine", None)
     if prediction_engine is not None:
@@ -488,8 +575,13 @@ async def dataset_configuration(
 
 
 @app.get("/api/datasets")
-def datasets() -> list[dict]:
-    return list_datasets()
+def datasets(workflow_scope: str | None = None) -> list[dict]:
+    if workflow_scope is not None and workflow_scope not in WORKFLOW_SCOPES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"workflow_scope must be one of {sorted(WORKFLOW_SCOPES)}.",
+        )
+    return list_datasets(workflow_scope=workflow_scope)
 
 
 @app.delete("/api/datasets/{dataset_id}")
@@ -524,7 +616,8 @@ def experiments() -> list[dict]:
 
 
 @app.post("/api/train")
-def train(
+async def train(
+    http_request: Request,
     dataset_id: int | None = None,
     algorithm: str = "logistic_regression",
     test_size: float = 0.2,
@@ -539,6 +632,8 @@ def train(
         test_size = request.test_size
         random_state = request.random_state
         feature_set = request.feature_set
+    if dataset_id is not None:
+        require_dataset_workflow_scope(dataset_id, OPERATIONS_SCOPE)
     training_config = {
         "source_mode": "classification",
         "request": {
@@ -549,7 +644,8 @@ def train(
             "feature_set": feature_set,
         },
     }
-    return run_recorded_training(
+    result = await asyncio.to_thread(
+        run_recorded_training,
         training_job_id=idempotency_key,
         model_type="classification",
         algorithm=algorithm,
@@ -563,6 +659,10 @@ def train(
             feature_set,
         ),
     )
+    prediction_engine = getattr(http_request.app.state, "prediction_engine", None)
+    if prediction_engine is not None:
+        await prediction_engine.refresh()
+    return result
 
 
 @app.post("/api/evaluate")

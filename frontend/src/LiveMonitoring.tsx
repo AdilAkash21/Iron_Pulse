@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   assessMachineOperatingLimits,
+  convertRulEstimateToHours,
   deduplicateByKey,
   filterForecastPointsForChart,
   filterByTimeRange,
@@ -167,6 +168,7 @@ type Machine = {
 type Prediction = {
   machine_id: string
   prediction_timestamp: string
+  data_source?: string
   prediction_status: string
   failure_prediction: {
     probability: number | null
@@ -188,6 +190,8 @@ type Prediction = {
     status: string
     method?: string
     reason?: string
+    experiment_id?: number | null
+    dataset_id?: number | null
   }
   future_failure_forecasts?: FutureFailureForecast[]
   health?: HealthObservation
@@ -305,7 +309,11 @@ type PredictionCapabilities = {
     }>
   }
   forecasting: Capability
-  rul: Capability
+  rul: Capability & {
+    experiment_id?: number | null
+    dataset_id?: number | null
+    unit?: string | null
+  }
 }
 
 type SchedulerStatus = {
@@ -317,6 +325,16 @@ type SchedulerStatus = {
 type SimulatorStatus = {
   interval_seconds: number
   machines: Machine[]
+}
+
+function getCapabilityDescription(capability?: Capability): string {
+  if (!capability || capability.status === 'checking') {
+    return 'Checking model compatibility.'
+  }
+  if (capability.reason) return capability.reason
+  return capability.available
+    ? 'A compatible model is available.'
+    : 'No compatible model is available.'
 }
 
 function apiUrl(path: string) {
@@ -741,6 +759,7 @@ export default function LiveMonitoring() {
   const [selectedRangeMinutes, setSelectedRangeMinutes] = useState(60)
   const [predictionIntervalInput, setPredictionIntervalInput] = useState('5')
   const [sensorIntervalInput, setSensorIntervalInput] = useState('5')
+  const [simulatorIntervalSeconds, setSimulatorIntervalSeconds] = useState<number | null>(null)
   const [scenarioInputs, setScenarioInputs] = useState<Record<string, string>>({})
   const [actionBusy, setActionBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -771,6 +790,7 @@ export default function LiveMonitoring() {
       if (machine.latest_reading) noteReadingReceived(machine.latest_reading)
     }
     setSensorIntervalInput(String(simulatorStatus.interval_seconds))
+    setSimulatorIntervalSeconds(simulatorStatus.interval_seconds)
     setCapabilities(capabilityStatus)
     setScheduler(schedulerStatus)
     setPredictionIntervalInput(String(schedulerStatus.interval_seconds))
@@ -999,12 +1019,6 @@ export default function LiveMonitoring() {
     latestReading?.sensor_values,
   )
   const latestPrediction = livePredictions[selectedMachineId] ?? null
-  const latestRulUnit = latestPrediction?.rul.unit
-    ?? [...predictionHistory]
-      .reverse()
-      .find((item) => typeof item.rul.unit === 'string')
-      ?.rul.unit
-    ?? 'hours'
   const latestHistoricalHealth = healthHistory.at(-1)
   const latestHealth = latestPrediction?.health
     ?? (latestHistoricalHealth?.machine_id === selectedMachineId
@@ -1015,6 +1029,9 @@ export default function LiveMonitoring() {
     : null
   const futureForecastModels = capabilities?.future_failure_forecast?.supported_horizons ?? []
   const primaryForecastModel = futureForecastModels[0]
+  const primaryForecastHorizon = primaryForecastModel
+    ? `${primaryForecastModel.horizon} ${primaryForecastModel.unit}`
+    : null
   const completedSensorForecasts = Object.entries(
     sensorForecastsByMachine[selectedMachineId] ?? {},
   )
@@ -1113,6 +1130,25 @@ export default function LiveMonitoring() {
     return sortTimePoints(points)
   }
 
+  const getRulPoints = (): TimePoint[] => {
+    const activeExperimentId = capabilities?.rul.experiment_id
+    return getPredictionPoints((item) => {
+      if (
+        activeExperimentId != null
+        && item.rul.experiment_id !== activeExperimentId
+      ) {
+        return null
+      }
+      const sampleIntervalSeconds = item.forecasting.sample_interval_seconds
+        ?? (item.data_source === 'simulated' ? simulatorIntervalSeconds : null)
+      return convertRulEstimateToHours(
+        item.rul.estimate,
+        item.rul.unit,
+        sampleIntervalSeconds,
+      )
+    })
+  }
+
   const getFutureForecastPoints = (experimentId: number): TimePoint[] => (
     getPredictionPoints((item) => item.future_failure_forecasts
       ?.find((forecast) => forecast.experiment_id === experimentId && forecast.status === 'completed')
@@ -1146,11 +1182,25 @@ export default function LiveMonitoring() {
 
   const getSimulationRulPoints = (
     selector: (estimate: SimulationEstimate) => number,
-  ): TimePoint[] => sortTimePoints(visibleTelemetry.flatMap((reading) => {
-    const estimate = reading.simulation_estimate
-    if (reading.data_source !== 'simulated' || estimate?.source !== 'simulator') return []
-    return [{ timestamp: reading.timestamp, value: selector(estimate) }]
-  }))
+  ): TimePoint[] => {
+    if (
+      typeof simulatorIntervalSeconds !== 'number'
+      || !Number.isFinite(simulatorIntervalSeconds)
+      || simulatorIntervalSeconds <= 0
+    ) {
+      return []
+    }
+    return sortTimePoints(visibleTelemetry.flatMap((reading) => {
+      const estimate = reading.simulation_estimate
+      if (reading.data_source !== 'simulated' || estimate?.source !== 'simulator') return []
+      const value = convertRulEstimateToHours(
+        selector(estimate),
+        'cycles',
+        simulatorIntervalSeconds,
+      )
+      return value === null ? [] : [{ timestamp: reading.timestamp, value }]
+    }))
+  }
 
   const runAction = async (action: () => Promise<void>, successMessage: string) => {
     setActionBusy(true)
@@ -1466,9 +1516,11 @@ export default function LiveMonitoring() {
               <li key={label}>
                 <span>{label}</span>
                 <strong className={capability?.available ? 'available' : 'unavailable'}>
-                  {capability?.status ?? 'checking'}
+                  {capability?.status === 'unsupported'
+                    ? 'unavailable'
+                    : capability?.status ?? 'checking'}
                 </strong>
-                <small>{capability?.reason ?? 'Checking model compatibility.'}</small>
+                <small>{getCapabilityDescription(capability)}</small>
               </li>
             ))}
           </ul>
@@ -1676,15 +1728,15 @@ export default function LiveMonitoring() {
       </div>
       <div className="live-chart-grid">
         <TimeSeriesChart
-          title={primaryForecastModel
-            ? 'Future failure probability · within 1 hour'
+          title={primaryForecastHorizon
+            ? `Future failure probability · within ${primaryForecastHorizon}`
             : 'Future failure probability'}
           unit="probability"
           points={primaryForecastModel ? getFutureForecastPoints(primaryForecastModel.experiment_id) : []}
           timeWindow={chartTimeWindow}
           gapThresholdMs={predictionGapThresholdMs}
           description={primaryForecastModel
-            ? `${primaryForecastModel.algorithm.replaceAll('_', ' ')} model · failure forecast`
+            ? `${primaryForecastModel.algorithm.replaceAll('_', ' ')} model · per-reading estimate for this horizon; advisory, not an observed failure.`
             : 'No validated model is loaded for a future failure forecast.'}
           emptyMessage={primaryForecastModel
             ? 'Waiting for the next compatible sensor reading to generate a forecast.'
@@ -1800,30 +1852,30 @@ export default function LiveMonitoring() {
               || latestPrediction?.rul.method === 'validated_simulated_run_to_failure_model'
               ? 'Trained ML model'
               : 'Model unavailable'}
-          unit={latestRulUnit}
-          points={getPredictionPoints((item) => item.rul.estimate)}
+          unit="hours"
+          points={getRulPoints()}
           timeWindow={chartTimeWindow}
           gapThresholdMs={predictionGapThresholdMs}
           description={latestPrediction?.rul.method === 'linear_health_degradation'
             ? 'Estimated from the relative Health Index trend; this is not a trained RUL model. Advisory only.'
             : capabilities?.rul.available
               || latestPrediction?.rul.method === 'validated_simulated_run_to_failure_model'
-              ? 'Trained on generated run-to-failure data; estimates cycles from sensor readings. Advisory and not validated on real equipment.'
+              ? 'Cycle estimates are converted to hours using the telemetry sampling interval. Trained on generated run-to-failure data; advisory and not validated on real equipment.'
               : 'No compatible trained RUL model is available. Historical points may be prior Health Index estimates; simulator-only remaining life is shown separately.'}
           emptyMessage={capabilities?.rul.available
-            ? 'No validated RUL history is available.'
+            ? 'RUL history is unavailable or cannot be converted to hours without a valid telemetry sampling interval.'
             : capabilities?.rul.reason
               ?? 'Generate and validate a compatible run-to-failure RUL model to enable live estimates.'}
         />
         <TimeSeriesChart
           title="Simulator-only remaining life"
           badge="Simulator heuristic"
-          unit="cycles"
+          unit="hours"
           points={getSimulationRulPoints((estimate) => estimate.remaining_useful_life_cycles)}
           timeWindow={chartTimeWindow}
           gapThresholdMs={simulatorGapThresholdMs}
-          description="Calculated from simulated wear and scenario state; not a trained model or real-equipment estimate."
-          emptyMessage="Only generated for simulator readings; this is not a trained RUL model."
+          description="Converted to hours using the configured simulator interval; calculated from simulated wear and scenario state, not a trained model or real-equipment estimate."
+          emptyMessage="Only generated for simulator readings with a valid interval; this is not a trained RUL model."
         />
       </div>
 
@@ -2033,6 +2085,52 @@ export default function LiveMonitoring() {
               <small>Derived from simulated wear and scenario state; not a trained RUL model.</small>
             </div>
           )}
+          <div className="live-simulator-training" aria-label="Live simulator model training">
+            <p>
+              Train the live RUL model from built-in simulator histories. Uploaded Operations
+              Dashboard datasets are not used.
+            </p>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={actionBusy}
+              onClick={() => void runAction(async () => {
+                const result = await fetchJson<{
+                  training: { status?: string }
+                }>('/api/simulator/rul/train', { method: 'POST' })
+                if (result.training?.status !== 'completed') {
+                  throw new Error('Simulator RUL training did not complete successfully.')
+                }
+              }, 'Live simulator RUL model trained and refreshed.')}
+            >
+              Train live simulator RUL model
+            </button>
+            <p>
+              Train the live failure classifier from simulator histories. It is activated only
+              when validation beats its prevalence baseline; Operations models are not used.
+            </p>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={actionBusy}
+              onClick={() => void runAction(async () => {
+                const result = await fetchJson<{
+                  training: {
+                    status?: string
+                    quality_gate?: { passed?: boolean }
+                  }
+                }>('/api/simulator/failure-classifier/train', { method: 'POST' })
+                if (
+                  result.training?.status !== 'completed'
+                  || result.training.quality_gate?.passed !== true
+                ) {
+                  throw new Error('Simulator classifier did not pass its validation quality gate.')
+                }
+              }, 'Live simulator failure classifier passed validation and refreshed.')}
+            >
+              Train live simulator failure classifier
+            </button>
+          </div>
         </section>
 
         <section className="panel live-storage-panel" aria-labelledby="live-storage-heading">

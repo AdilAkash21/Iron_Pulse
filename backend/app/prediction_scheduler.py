@@ -8,7 +8,7 @@ from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 import numpy as np
 from pydantic import BaseModel, Field
 
-from app.health_index import HealthIndexTracker
+from app.health_index import HEALTH_MODEL_VERSION, HealthIndexTracker
 from app.prediction_engine import StreamingPredictionEngine
 from app.sensor_processing import SensorProcessor
 from app.streaming_forecasting import forecast_sensor_readings
@@ -119,12 +119,14 @@ class PredictionScheduler:
             for machine_id in processor.machine_ids
         }
         self._stop_event = asyncio.Event()
+        self._wake_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
         if self._task is not None and not self._task.done():
             return
         self._stop_event.clear()
+        self._wake_event.clear()
         self._task = asyncio.create_task(
             self._run(),
             name="streaming-prediction-scheduler",
@@ -135,6 +137,7 @@ class PredictionScheduler:
         if task is None:
             return
         self._stop_event.set()
+        self._wake_event.set()
         await task
         self._task = None
 
@@ -142,6 +145,7 @@ class PredictionScheduler:
         if not 0.1 <= interval_seconds <= 3600:
             raise ValueError("interval_seconds must be between 0.1 and 3600")
         self.interval_seconds = interval_seconds
+        self._wake_event.set()
 
     async def reset_machines(self, machine_ids: list[str]) -> None:
         for machine_id in machine_ids:
@@ -400,7 +404,7 @@ class PredictionScheduler:
                 "degradation_trend": "insufficient_history",
                 "baseline_status": "unavailable",
                 "method": "relative_sensor_distance",
-                "model_version": "health-v1",
+                "model_version": HEALTH_MODEL_VERSION,
                 "reliability": "insufficient_data",
                 "data_quality": {
                     "status": "unavailable",
@@ -438,7 +442,7 @@ class PredictionScheduler:
                 "degradation_trend": "insufficient_history",
                 "baseline_status": "unavailable",
                 "method": "relative_sensor_distance",
-                "model_version": "health-v1",
+                "model_version": HEALTH_MODEL_VERSION,
                 "reliability": "insufficient_data",
                 "data_quality": {
                     "status": "error",
@@ -459,12 +463,17 @@ class PredictionScheduler:
                 raise
             except Exception:
                 logger.exception("Streaming prediction scheduler cycle failed.")
+            self._wake_event.clear()
+            if self._stop_event.is_set():
+                break
             delay = max(
                 self.interval_seconds - (loop.time() - cycle_started),
                 0,
             )
+            if delay == 0:
+                continue
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                await asyncio.wait_for(self._wake_event.wait(), timeout=delay)
             except TimeoutError:
                 continue
 

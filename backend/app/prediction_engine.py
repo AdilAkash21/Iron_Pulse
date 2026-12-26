@@ -24,6 +24,7 @@ from app.services import (
     _resolve_model_path,
 )
 from app.simulator import AI4I_FEATURE_NAMES, TelemetryMessage
+from app.workflow_scope import LIVE_MONITORING_SCOPE, get_dataset_workflow_scope
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +91,9 @@ class DatabaseModelCatalog:
                     feature_columns = tuple(
                         json.loads(experiment.feature_columns_json or "[]")
                     )
+                    dataset_configuration = json.loads(
+                        experiment.dataset.configuration_json or "{}"
+                    )
                 except (TypeError, json.JSONDecodeError):
                     reasons.append("an experiment has an invalid feature schema")
                     continue
@@ -97,7 +101,30 @@ class DatabaseModelCatalog:
                     continue
 
                 dataset = experiment.dataset
-                if dataset is None or dataset.target_column != "Machine failure":
+                if (
+                    dataset is None
+                    or get_dataset_workflow_scope(
+                        dataset_configuration,
+                        dataset.source,
+                    ) != LIVE_MONITORING_SCOPE
+                ):
+                    continue
+                simulator_training = (
+                    dataset_configuration.get("simulator_training")
+                    if isinstance(dataset_configuration, dict)
+                    else None
+                )
+                simulator_target = (
+                    dataset is not None
+                    and dataset.source == "synthetic"
+                    and dataset.target_column == "Failure_Label"
+                    and isinstance(simulator_training, dict)
+                    and simulator_training.get("failure_label_source")
+                    == "built-in simulator failure scenario"
+                )
+                if dataset is None or (
+                    dataset.target_column != "Machine failure" and not simulator_target
+                ):
                     reasons.append("the AI4I feature model does not use the expected target")
                     continue
                 if dataset.task_type != "classification" or dataset.validation_status != "validated":
@@ -174,7 +201,12 @@ class DatabaseModelCatalog:
                 dataset = experiment.dataset
                 simulator_training = configuration.get("simulator_training")
                 if not (
-                    isinstance(simulator_training, dict)
+                    dataset is not None
+                    and get_dataset_workflow_scope(
+                        configuration,
+                        dataset.source,
+                    ) == LIVE_MONITORING_SCOPE
+                    and isinstance(simulator_training, dict)
                     and simulator_training.get("rul_training_data") is True
                 ):
                     continue
@@ -634,6 +666,11 @@ class StreamingPredictionEngine:
                 or any(left >= right for left, right in zip(boundaries, boundaries[1:]))
             ):
                 invalid_reasons.append("a future forecast model has invalid configuration")
+                continue
+            if candidate.feature_columns != AI4I_FEATURE_NAMES:
+                invalid_reasons.append(
+                    "a future forecast model does not match the live telemetry feature schema"
+                )
                 continue
             if not candidate.model_path.is_file():
                 invalid_reasons.append("a validated future forecast model artifact is missing")

@@ -149,6 +149,15 @@ test('formats probabilities as percentages while preserving other chart units', 
   assert.equal(utilities.formatTimeSeriesValue(56.789, '°C'), '56.79 °C')
 })
 
+test('converts RUL estimates to hours and rejects cycles without a valid sample interval', () => {
+  assert.equal(utilities.convertRulEstimateToHours(720, 'cycles', 5), 1)
+  assert.equal(utilities.convertRulEstimateToHours(2, 'hours'), 2)
+  assert.equal(utilities.convertRulEstimateToHours(120, 'minutes'), 2)
+  assert.equal(utilities.convertRulEstimateToHours(720, 'cycles'), null)
+  assert.equal(utilities.convertRulEstimateToHours(720, 'cycles', 0), null)
+  assert.equal(utilities.convertRulEstimateToHours(-1, 'hours'), null)
+})
+
 test('retains the newest completed forecast when later predictions are incomplete or older', () => {
   const firstForecast = {
     predictionTimestamp: '2026-12-22T18:00:00Z',

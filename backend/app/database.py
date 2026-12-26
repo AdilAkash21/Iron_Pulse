@@ -1,9 +1,11 @@
+import json
 from pathlib import Path
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from app.core.config import DATABASE_PATH
+from app.workflow_scope import add_dataset_workflow_scope
 
 
 class Base(DeclarativeBase):
@@ -20,6 +22,7 @@ def init_db() -> None:
     Path(DATABASE_PATH.parent).mkdir(parents=True, exist_ok=True)
     Base.metadata.create_all(bind=engine)
     _migrate_existing_schema()
+    _migrate_dataset_workflow_scopes()
 
 
 def _migrate_existing_schema() -> None:
@@ -62,3 +65,23 @@ def _migrate_existing_schema() -> None:
                     connection.exec_driver_sql(
                         f"ALTER TABLE {table} ADD COLUMN {name} {definition}"
                     )
+
+
+def _migrate_dataset_workflow_scopes() -> None:
+    with engine.begin() as connection:
+        datasets = connection.exec_driver_sql(
+            "SELECT id, source, configuration_json FROM datasets"
+        ).fetchall()
+        for dataset_id, source, configuration_json in datasets:
+            try:
+                configuration = json.loads(configuration_json or "{}")
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(configuration, dict):
+                continue
+            scoped_configuration = add_dataset_workflow_scope(configuration, source or "")
+            if scoped_configuration != configuration:
+                connection.exec_driver_sql(
+                    "UPDATE datasets SET configuration_json = ? WHERE id = ?",
+                    (json.dumps(scoped_configuration, allow_nan=False), dataset_id),
+                )

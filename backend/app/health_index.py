@@ -10,7 +10,7 @@ from typing import Any, Callable
 from app.simulator import SensorValues, TelemetryMessage
 
 HEALTH_METHOD = "relative_sensor_distance"
-HEALTH_MODEL_VERSION = "health-v2"
+HEALTH_MODEL_VERSION = "health-v3"
 SENSOR_FIELDS = tuple(SensorValues.model_fields)
 HEALTH_INDEX_EXCLUDED_FIELDS = frozenset({"tool_wear_min"})
 
@@ -19,7 +19,7 @@ HEALTH_INDEX_EXCLUDED_FIELDS = frozenset({"tool_wear_min"})
 class HealthIndexConfig:
     baseline_readings: int = 10
     rolling_window_readings: int = 5
-    relative_scale_tolerance: float = 0.05
+    relative_scale_tolerance: float = 0.1
     end_of_life_health_threshold: float = 20.0
     forecast_points: int = 6
     forecast_step_seconds: float = 5.0
@@ -87,6 +87,11 @@ class HealthIndexTracker:
             for field_name, value in available_fields.items()
             if field_name not in HEALTH_INDEX_EXCLUDED_FIELDS
         }
+        baseline_fields = {
+            field_name: value
+            for field_name, value in self._filtered_sensor_values([message]).items()
+            if field_name not in HEALTH_INDEX_EXCLUDED_FIELDS
+        }
         data_quality = {
             "available_sensor_count": len(available_fields),
             "sensor_count": len(SENSOR_FIELDS),
@@ -120,9 +125,11 @@ class HealthIndexTracker:
             )
 
         if len(state.baseline_samples) < self.config.baseline_readings:
-            state.baseline_samples.append(health_fields)
+            if baseline_fields:
+                state.baseline_samples.append(baseline_fields)
             if len(state.baseline_samples) >= self.config.baseline_readings:
                 state.baseline = self._build_baseline(state.baseline_samples)
+            data_quality["baseline_readings"] = len(state.baseline_samples)
             return self._observation(
                 message,
                 state,
@@ -194,6 +201,7 @@ class HealthIndexTracker:
             previous_health=previous_health,
             degradation_rate=degradation_rate,
             degradation_rate_change=degradation_rate_change,
+            previous_raw_health_samples=list(state.health_samples)[:-1],
         )
         event_flags = {
             "abnormal_behavior": bool(message.abnormal_behavior),
@@ -346,13 +354,22 @@ class HealthIndexTracker:
         previous_health: float | None,
         degradation_rate: float | None,
         degradation_rate_change: float | None,
+        previous_raw_health_samples: list[float],
     ) -> str:
         if previous_health is None or degradation_rate is None:
             return "insufficient_history"
+        raw_deviation = raw_health - health_index
+        persistent_shift = any(
+            abs(sample - health_index)
+            > self.config.temporary_fluctuation_threshold / 2
+            and (sample - health_index) * raw_deviation > 0
+            for sample in previous_raw_health_samples
+        )
         if (
             abs(raw_health - health_index)
             > self.config.temporary_fluctuation_threshold
             and abs(health_index - previous_health) < 2.0
+            and not persistent_shift
         ):
             return "temporary_fluctuation"
         if previous_health - health_index > self.config.sudden_drop_threshold:

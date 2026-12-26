@@ -39,9 +39,10 @@ def test_health_index_calibrates_then_tracks_gradual_degradation() -> None:
     assert observation["status"] == "calibrating"
     assert observation["health_index"] is None
     assert observation["baseline_status"] == "calibrating"
+    assert observation["data_quality"]["baseline_readings"] == 10
 
     simulator.set_scenario("gradual_deterioration")
-    for index in range(10, 20):
+    for index in range(10, 40):
         reading = _reading(simulator, start + timedelta(seconds=index * 5))
         readings.append(reading)
         observation = tracker.update(reading, readings[-5:])
@@ -58,6 +59,29 @@ def test_health_index_calibrates_then_tracks_gradual_degradation() -> None:
     }
     assert observation["reliability"] == "relative_estimate"
     assert observation["reason"] is None
+
+
+def test_health_index_is_stable_during_seeded_normal_operation() -> None:
+    start = datetime.now(timezone.utc) - timedelta(seconds=5 * 179)
+    simulator = MachineSimulator(
+        "MACHINE_001",
+        "L",
+        seed=2025,
+        equipment_type="Motor",
+    )
+    tracker = HealthIndexTracker()
+    readings = []
+    health_indices = []
+
+    for index in range(180):
+        reading = _reading(simulator, start + timedelta(seconds=index * 5))
+        readings.append(reading)
+        observation = tracker.update(reading, readings[-5:])
+        if observation["health_index"] is not None:
+            health_indices.append(observation["health_index"])
+
+    assert len(health_indices) > 100
+    assert max(health_indices) - min(health_indices) < 35.0
 
 
 def test_temporary_abnormal_spike_does_not_permanently_reduce_filtered_health() -> None:

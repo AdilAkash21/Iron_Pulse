@@ -16,6 +16,7 @@ type DatasetInfo = {
   id: number
   name: string
   source: string
+  workflow_scope?: 'operations' | 'live_monitoring'
   row_count: number
   feature_count: number
   target_column: string | null
@@ -246,32 +247,6 @@ type RulStatus = {
   }
 }
 
-type DegradationRul = {
-  available: boolean
-  estimate: number | null
-  unit: string
-  method: string
-  reason?: string | null
-  lower_estimate?: number | null
-  upper_estimate?: number | null
-}
-
-type StreamingSchedulerStatus = {
-  machines: Record<string, {
-    last_prediction?: {
-      health?: {
-        rul?: DegradationRul
-      }
-    } | null
-  }>
-}
-
-type LiveDegradationEstimate = {
-  machineId: string
-  estimate: number
-  unit: string
-}
-
 type RulTrainingResult = {
   dataset_id: number
   experiment_id: number
@@ -305,16 +280,6 @@ type RulPredictionResult = {
   estimate: number
   unit: string
   advisory: boolean
-}
-
-function getMedian(values: number[]): number | null {
-  const sorted = values.filter(Number.isFinite).sort((left, right) => left - right)
-  if (sorted.length === 0) return null
-
-  const middle = Math.floor(sorted.length / 2)
-  return sorted.length % 2 === 0
-    ? (sorted[middle - 1] + sorted[middle]) / 2
-    : sorted[middle]
 }
 
 const RUL_CYCLES_PER_HOUR = 1
@@ -587,12 +552,15 @@ function getVisibleDatasets(
   latestUploadDatasetIds: number[] | null,
   matchingForecastDatasetIds: number[] = [],
 ): DatasetInfo[] {
-  if (!showOnlyUploaded) return datasets
+  const operationsDatasets = datasets.filter(
+    (dataset) => dataset.workflow_scope !== 'live_monitoring',
+  )
+  if (!showOnlyUploaded) return operationsDatasets
 
-  const defaultDatasetId = getDefaultDatasetId(datasets)
+  const defaultDatasetId = getDefaultDatasetId(operationsDatasets)
   const latestIds = latestUploadDatasetIds?.length ? new Set(latestUploadDatasetIds) : null
   const forecastIds = new Set(matchingForecastDatasetIds)
-  return datasets.filter((dataset) => (
+  return operationsDatasets.filter((dataset) => (
     dataset.id === defaultDatasetId
     || (latestIds
       ? latestIds.has(dataset.id) || forecastIds.has(dataset.id)
@@ -740,8 +708,6 @@ function OperationsDashboard() {
   const [datasetConfigurationStatus, setDatasetConfigurationStatus] = useState<string | null>(null)
   const [experiments, setExperiments] = useState<Experiment[]>([])
   const [rulStatus, setRulStatus] = useState<RulStatus | null>(null)
-  const [degradationRulEstimates, setDegradationRulEstimates] = useState<LiveDegradationEstimate[]>([])
-  const [degradationRulError, setDegradationRulError] = useState<string | null>(null)
   const [rulTraining, setRulTraining] = useState(false)
   const [rulTrainingError, setRulTrainingError] = useState<string | null>(null)
   const [rulTrainingResult, setRulTrainingResult] = useState<RulTrainingResult | null>(null)
@@ -825,7 +791,7 @@ function OperationsDashboard() {
   useEffect(() => {
     let cancelled = false
     Promise.all([
-      fetchJson<DatasetInfo[]>('/api/datasets'),
+      fetchJson<DatasetInfo[]>('/api/datasets?workflow_scope=operations'),
       fetchJson<Experiment[]>('/api/experiments'),
     ])
       .then(([availableDatasets, history]) => {
@@ -875,6 +841,9 @@ function OperationsDashboard() {
       || !rulStatus.experiment_id
       || rulStatus.dataset_id !== selectedDatasetId
     ) {
+      setRulHistoricalTail(null)
+      setRulHistoricalTailError(null)
+      setRulHistoricalTailLoading(false)
       return
     }
 
@@ -916,48 +885,6 @@ function OperationsDashboard() {
     rulStatus?.experiment_id,
     rulHistoricalTailRetry,
   ])
-
-  useEffect(() => {
-    let cancelled = false
-    let loading = false
-    const refreshDegradationRul = async () => {
-      if (loading) return
-      loading = true
-      try {
-        const status = await fetchJson<StreamingSchedulerStatus>('/api/streaming/prediction-scheduler')
-        const estimates = Object.entries(status.machines).flatMap(([machineId, machine]) => {
-          const rul = machine.last_prediction?.health?.rul
-          return (
-            rul?.available
-            && rul.method === 'linear_health_degradation'
-            && typeof rul.estimate === 'number'
-            && Number.isFinite(rul.estimate)
-          )
-            ? [{ machineId, estimate: rul.estimate, unit: rul.unit }]
-            : []
-        })
-        if (!cancelled) {
-          setDegradationRulEstimates(estimates)
-          setDegradationRulError(null)
-        }
-      } catch (error) {
-        if (!cancelled) {
-          setDegradationRulEstimates([])
-          setDegradationRulError(
-            error instanceof Error ? error.message : 'Could not load live degradation estimates.',
-          )
-        }
-      } finally {
-        loading = false
-      }
-    }
-    void refreshDegradationRul()
-    const intervalId = window.setInterval(() => void refreshDegradationRul(), 5000)
-    return () => {
-      cancelled = true
-      window.clearInterval(intervalId)
-    }
-  }, [])
 
   useEffect(() => {
     if (selectedDatasetId === null) return
@@ -1220,7 +1147,9 @@ function OperationsDashboard() {
       setLatestUploadDatasetIds(latestIds)
       window.localStorage.setItem('ml-platform-latest-upload-ids', JSON.stringify(latestIds))
       try {
-        const availableDatasets = await fetchJson<DatasetInfo[]>('/api/datasets')
+        const availableDatasets = await fetchJson<DatasetInfo[]>(
+          '/api/datasets?workflow_scope=operations',
+        )
         setDatasets(getVisibleDatasets(availableDatasets, true, latestIds))
         if (lastAccepted) handleSelectDataset(lastAccepted.id)
         const rejectedCount = results.filter((result) => !result.accepted).length
@@ -1739,12 +1668,6 @@ function OperationsDashboard() {
   )
     ? rulPredictionDatasetId
     : futurePredictionDatasets[0]?.id ?? null
-  const degradationRulUnit = degradationRulEstimates[0]?.unit ?? 'hours'
-  const liveDegradationRulMedian = getMedian(
-    degradationRulEstimates
-      .filter((estimate) => estimate.unit === degradationRulUnit)
-      .map((estimate) => estimate.estimate),
-  )
   const activeRulForecast = rulStatus?.available
     && rulStatus.dataset_id === selectedDatasetId
     && rulDatasetPrediction !== null
@@ -1767,14 +1690,14 @@ function OperationsDashboard() {
   const rulMetricUnit = rulTrainingResult?.target_unit
     ?? selectedDataset?.rul_schema?.target_unit
     ?? 'cycles'
-  const rulDisplayMetricUnit = toRulDisplayValue(0, rulMetricUnit).unit
+  const rulDisplayMetricUnit = rulMetricUnit
   const rulMetrics = rulTrainingResult?.metrics ?? rulStatus?.metrics
   const rulChartRows: Array<{ label: string; value: number; baseline?: boolean }> = rulMetrics ? [
-    { label: 'Validation MAE', value: toRulDisplayValue(rulMetrics.validation_mae, rulMetricUnit).value },
-    { label: 'Test MAE', value: toRulDisplayValue(rulMetrics.test_mae, rulMetricUnit).value },
+    { label: 'Validation MAE', value: rulMetrics.validation_mae },
+    { label: 'Test MAE', value: rulMetrics.test_mae },
     {
       label: 'Median baseline',
-      value: toRulDisplayValue(rulMetrics.baseline_test_mae, rulMetricUnit).value,
+      value: rulMetrics.baseline_test_mae,
       baseline: true,
     },
   ].filter((item) => Number.isFinite(item.value)) : []
@@ -2160,30 +2083,19 @@ function OperationsDashboard() {
           </article>
         </section>
 
-        <section className="content-grid lower-grid safety-status-grid" aria-label="Model safety and monitoring status">
+        <section className="content-grid lower-grid safety-status-grid" aria-label="Historical dataset model results">
           <article className="panel safety-status-panel">
             <div className="panel-header">
               <h3>Remaining useful life</h3>
-              <span className={`quality-badge ${liveDegradationRulMedian !== null ? 'good' : ''}`}>
-                {liveDegradationRulMedian !== null
-                  ? 'Degradation estimate'
-                  : activeRulHistoricalTail
-                    ? 'Historical dataset estimate'
-                    : 'Waiting for telemetry'}
+              <span className={`quality-badge ${activeRulHistoricalTail ? 'good' : ''}`}>
+                {activeRulHistoricalTail
+                  ? 'Historical dataset estimate'
+                  : rulHistoricalTailLoading
+                    ? 'Evaluating historical data'
+                    : 'Historical estimate unavailable'}
               </span>
             </div>
-            {liveDegradationRulMedian !== null ? (
-              <div className="safety-rul-estimate" role="status" aria-live="polite">
-                <span>Median degradation-based remaining life</span>
-                <strong>
-                  {liveDegradationRulMedian.toFixed(1)} <span>{degradationRulUnit}</span>
-                </strong>
-                <small>
-                  Linear Health Index degradation extrapolation across {degradationRulEstimates.length} live machine(s).
-                  Advisory estimate to the configured end-of-life threshold.
-                </small>
-              </div>
-            ) : activeRulHistoricalTail ? (
+            {activeRulHistoricalTail ? (
               <div className="safety-rul-estimate" role="status" aria-live="polite">
                 <span>Median historical model estimate at latest non-failure observation</span>
                 <strong>
@@ -2197,22 +2109,26 @@ function OperationsDashboard() {
                 </small>
               </div>
             ) : (
-              <>
-                <p>
-                  {degradationRulError
-                    ? 'Live degradation estimate could not be loaded.'
-                    : 'A current remaining-life estimate is not available yet.'}
-                </p>
+              <div className="safety-rul-estimate" role="status" aria-live="polite">
+                <span>Historical RUL estimate</span>
+                <strong>{rulHistoricalTailLoading ? 'Calculating…' : 'Unavailable'}</strong>
                 <small>
-                  {degradationRulError
-                    ?? 'The Health Index degradation model needs chronological live sensor history. RUL labels in a training CSV are not current-machine estimates. Start the simulator in Live Monitoring or connect a sensor feed to begin collecting that history.'}
+                  {rulHistoricalTailLoading
+                    ? 'Evaluating the validated model on held-out historical assets.'
+                    : rulHistoricalTailError
+                      ? 'The historical estimate could not be calculated.'
+                      : rulStatus?.available && rulStatus.dataset_id === selectedDatasetId
+                        ? 'The held-out historical estimate is not available yet.'
+                        : rulStatus?.dataset_id === selectedDatasetId
+                          ? rulStatus.reason
+                          : 'Select a dataset with a validated RUL model to view its historical estimate.'}
                 </small>
-              </>
+              </div>
             )}
-            {rulStatus?.available && (
+            {rulStatus?.available && rulStatus.dataset_id === selectedDatasetId && (
               <div className="safety-rul-prompt">
                 <p>
-                  The validated regression model is separate from the live degradation estimate.
+                  This retrospective estimate uses held-out historical assets; it is not a current-machine estimate.
                   {rulHistoricalTailLoading && ' Calculating a held-out historical dataset estimate…'}
                 </p>
                 {rulHistoricalTailError && (
@@ -2951,17 +2867,17 @@ function OperationsDashboard() {
                       <div className="rul-metrics">
                         <span>
                           Test MAE <strong>
-                            {toRulDisplayValue(rulTrainingResult.metrics.test_mae, rulTrainingResult.target_unit).value.toFixed(2)} {rulDisplayMetricUnit}
+                            {rulTrainingResult.metrics.test_mae.toFixed(2)} {rulDisplayMetricUnit}
                           </strong>
                         </span>
                         <span>
                           Baseline MAE <strong>
-                            {toRulDisplayValue(rulTrainingResult.metrics.baseline_test_mae, rulTrainingResult.target_unit).value.toFixed(2)} {rulDisplayMetricUnit}
+                            {rulTrainingResult.metrics.baseline_test_mae.toFixed(2)} {rulDisplayMetricUnit}
                           </strong>
                         </span>
                         <span>
                           Test RMSE <strong>
-                            {toRulDisplayValue(rulTrainingResult.metrics.test_rmse, rulTrainingResult.target_unit).value.toFixed(2)} {rulDisplayMetricUnit}
+                            {rulTrainingResult.metrics.test_rmse.toFixed(2)} {rulDisplayMetricUnit}
                           </strong>
                         </span>
                       </div>

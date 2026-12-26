@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from app.services import (
     _train_pipeline,
     get_dataset_by_id,
 )
+from app.workflow_scope import LIVE_MONITORING_SCOPE, get_dataset_workflow_scope
 
 
 class ForecastSuitabilityError(ValueError):
@@ -1067,10 +1069,22 @@ def load_live_forecast_candidates() -> tuple[list[dict[str, Any]], str]:
             .order_by(ExperimentRecord.created_at.desc(), ExperimentRecord.id.desc())
             .all()
         )
-        selected_dataset_id = experiments[0].dataset_id if experiments else None
+        live_experiments = []
+        for experiment in experiments:
+            dataset = experiment.dataset
+            if dataset is None:
+                continue
+            try:
+                configuration = json.loads(dataset.configuration_json or "{}")
+            except json.JSONDecodeError:
+                continue
+            if get_dataset_workflow_scope(configuration, dataset.source) == LIVE_MONITORING_SCOPE:
+                live_experiments.append(experiment)
+
+        selected_dataset_id = live_experiments[0].dataset_id if live_experiments else None
         experiment_ids: list[int] = []
         seen_horizons: set[tuple[float, str]] = set()
-        for experiment in experiments:
+        for experiment in live_experiments:
             if experiment.dataset_id != selected_dataset_id:
                 continue
             try:

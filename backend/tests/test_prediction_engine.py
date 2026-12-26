@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import pandas as pd
 import joblib
@@ -8,14 +9,132 @@ from sklearn.compose import ColumnTransformer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
+from app import prediction_engine
+from app.database import Base
+from app.models import DatasetRecord, ExperimentRecord
 from app.prediction_engine import (
+    DatabaseModelCatalog,
     ModelCandidate,
     RULModelCandidate,
     StreamingPredictionEngine,
     router as prediction_router,
 )
 from app.simulator import AI4I_FEATURE_NAMES, MachineSimulator, TelemetryMessage
+
+
+def test_simulator_failure_experiment_is_compatible_only_with_generated_labels(
+    tmp_path, monkeypatch
+) -> None:
+    database_engine = create_engine(f"sqlite:///{tmp_path / 'catalog.sqlite3'}")
+    Base.metadata.create_all(database_engine)
+    session_factory = sessionmaker(bind=database_engine)
+    monkeypatch.setattr(prediction_engine, "SessionLocal", session_factory)
+
+    dataset_path = tmp_path / "simulator.csv"
+    dataset_path.write_text("simulated training data", encoding="utf-8")
+    model_path = tmp_path / "simulator-model.joblib"
+    model_path.write_bytes(b"test artifact")
+    fingerprint = "simulator-training-fingerprint"
+    db = session_factory()
+    try:
+        dataset = DatasetRecord(
+            id=31,
+            name="Simulator failure training",
+            file_path=str(dataset_path),
+            source="synthetic",
+            target_column="Failure_Label",
+            task_type="classification",
+            validation_status="validated",
+            configuration_json=json.dumps({
+                "simulator_training": {
+                    "failure_label_source": "built-in simulator failure scenario",
+                },
+            }),
+            fingerprint=fingerprint,
+        )
+        db.add(dataset)
+        db.add(
+            ExperimentRecord(
+                id=41,
+                dataset_id=31,
+                algorithm="logistic_regression",
+                task_type="classification",
+                feature_columns_json=json.dumps(AI4I_FEATURE_NAMES),
+                model_path=str(model_path),
+                source_fingerprint=fingerprint,
+                status="completed",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    candidate, reason = DatabaseModelCatalog().find_compatible()
+    assert candidate is not None, reason
+    assert candidate.dataset_id == 31
+
+    db = session_factory()
+    try:
+        dataset = db.query(DatasetRecord).filter(DatasetRecord.id == 31).one()
+        dataset.configuration_json = "{}"
+        db.commit()
+    finally:
+        db.close()
+
+    candidate, _ = DatabaseModelCatalog().find_compatible()
+    assert candidate is None
+
+    database_engine.dispose()
+
+
+def test_uploaded_ai4i_model_is_not_selected_for_live_monitoring(
+    tmp_path, monkeypatch
+) -> None:
+    database_engine = create_engine(f"sqlite:///{tmp_path / 'catalog.sqlite3'}")
+    Base.metadata.create_all(database_engine)
+    session_factory = sessionmaker(bind=database_engine)
+    monkeypatch.setattr(prediction_engine, "SessionLocal", session_factory)
+
+    dataset_path = tmp_path / "uploaded-ai4i.csv"
+    dataset_path.write_text("uploaded training data", encoding="utf-8")
+    model_path = tmp_path / "uploaded-ai4i-model.joblib"
+    model_path.write_bytes(b"test artifact")
+    db = session_factory()
+    try:
+        dataset = DatasetRecord(
+            id=32,
+            name="Uploaded AI4I-shaped data",
+            file_path=str(dataset_path),
+            source="uploaded",
+            target_column="Machine failure",
+            task_type="classification",
+            validation_status="validated",
+            configuration_json=json.dumps({"workflow_scope": "live_monitoring"}),
+            fingerprint="uploaded-ai4i-fingerprint",
+        )
+        db.add(dataset)
+        db.add(
+            ExperimentRecord(
+                id=42,
+                dataset_id=32,
+                algorithm="logistic_regression",
+                task_type="classification",
+                feature_columns_json=json.dumps(AI4I_FEATURE_NAMES),
+                model_path=str(model_path),
+                source_fingerprint="uploaded-ai4i-fingerprint",
+                status="completed",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    candidate, _ = DatabaseModelCatalog().find_compatible()
+    assert candidate is None
+    database_engine.dispose()
 
 
 def _candidate(path, feature_columns=AI4I_FEATURE_NAMES) -> ModelCandidate:
@@ -154,6 +273,41 @@ def test_compatible_validated_rul_model_estimates_live_telemetry(tmp_path) -> No
         assert generic_result["rul"]["status"] == "unsupported"
         assert generic_result["rul"]["estimate"] is None
         assert "units" in generic_result["rul"]["reason"]
+
+    asyncio.run(exercise())
+
+
+def test_future_forecast_model_must_match_live_telemetry_schema(tmp_path) -> None:
+    async def exercise() -> None:
+        engine = StreamingPredictionEngine(
+            candidate_loader=lambda: (None, "No live classifier."),
+            forecast_candidate_loader=lambda: (
+                [{
+                    "experiment_id": 25,
+                    "dataset_id": 5,
+                    "algorithm": "logistic_regression",
+                    "model_version": "test-v1",
+                    "feature_columns": ["operating_hours", "load_pct"],
+                    "model_path": str(tmp_path / "not-loaded.joblib"),
+                    "horizon": 30,
+                    "horizon_unit": "minutes",
+                    "risk_thresholds": {
+                        "low_max": 0.2,
+                        "moderate_max": 0.4,
+                        "elevated_max": 0.6,
+                        "high_max": 0.8,
+                    },
+                }],
+                "",
+            ),
+            rul_candidate_loader=lambda: (None, "No live RUL model."),
+        )
+
+        await engine.refresh()
+
+        capability = engine.status()["future_failure_forecast"]
+        assert capability["available"] is False
+        assert "live telemetry feature schema" in capability["reason"]
 
     asyncio.run(exercise())
 

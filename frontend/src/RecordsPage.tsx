@@ -286,7 +286,7 @@ function RecordsPage() {
   useEffect(() => {
     if (!detail || detail.dataset_available || !detail.dataset_fingerprint) return
     let active = true
-    fetchJson<DatasetOption[]>('/api/datasets')
+    fetchJson<DatasetOption[]>('/api/datasets?workflow_scope=operations')
       .then((datasets) => {
         if (active) {
           setReplacementDatasets(datasets.filter((dataset) => (

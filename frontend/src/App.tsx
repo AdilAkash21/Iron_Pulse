@@ -841,9 +841,6 @@ function OperationsDashboard() {
       || !rulStatus.experiment_id
       || rulStatus.dataset_id !== selectedDatasetId
     ) {
-      setRulHistoricalTail(null)
-      setRulHistoricalTailError(null)
-      setRulHistoricalTailLoading(false)
       return
     }
 

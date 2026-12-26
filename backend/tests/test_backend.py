@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import sys
 from pathlib import Path
 from uuid import uuid4
@@ -11,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fastapi.testclient import TestClient
 import pandas as pd
 
-from app.main import app
+from app.main import app, cleanup_generated_storage_before_startup
 from app.database import SessionLocal
 from app.models import DatasetRecord, DriftBatchRecord, DriftMonitorRecord, ExperimentRecord, PredictionRecord
 from app.services import register_dataset_file
@@ -225,6 +226,57 @@ def test_upload_rejects_unrelated_csv_schema(client) -> None:
         files={"file": ("unrelated.csv", b"name,value\nsample,1\n", "text/csv")},
     )
     assert response.status_code == 422
+
+
+def test_generated_storage_cleanup_preserves_database_and_uploads(tmp_path, monkeypatch) -> None:
+    import app.main as main_module
+
+    database_path = tmp_path / "ml_platform.db"
+    database_path.write_bytes(b"database")
+    uploaded_dir = tmp_path / "Uploaded files"
+    uploaded_dir.mkdir()
+    (uploaded_dir / "dataset.csv").write_bytes(b"keep")
+
+    backup_dir = tmp_path / "backups"
+    drift_dir = tmp_path / "drift_feed"
+    training_dir = tmp_path / "training_sets"
+    artifact_dir = tmp_path / "artifacts"
+    report_dir = tmp_path / "reports"
+    for directory in (backup_dir, drift_dir, training_dir, artifact_dir, report_dir):
+        directory.mkdir()
+
+    (backup_dir / "old.sqlite3").write_bytes(b"backup")
+    (drift_dir / "old.json").write_bytes(b"drift")
+    (training_dir / "old.csv").write_bytes(b"training")
+    (artifact_dir / "old.joblib").write_bytes(b"artifact")
+    (report_dir / "old.json").write_bytes(b"report")
+    old_timestamp = __import__("time").time() - 31 * 24 * 60 * 60
+    os.utime(artifact_dir / "old.joblib", (old_timestamp, old_timestamp))
+    os.utime(report_dir / "old.json", (old_timestamp, old_timestamp))
+
+    monkeypatch.setattr(main_module, "DATABASE_PATH", database_path)
+    monkeypatch.setattr(main_module, "DATABASE_BACKUP_DIR", backup_dir)
+    monkeypatch.setattr(main_module, "DRIFT_FEED_DIR", drift_dir)
+    monkeypatch.setattr(main_module, "ARTIFACTS_DIR", artifact_dir)
+    monkeypatch.setattr(main_module, "REPORTS_DIR", report_dir)
+    monkeypatch.setattr(main_module, "TRAINING_DATA_DIR", training_dir)
+    monkeypatch.setattr(main_module, "LOW_DISK_SPACE_WARNING_BYTES", 50 * 1024 * 1024)
+    monkeypatch.setattr(
+        main_module.shutil,
+        "disk_usage",
+        lambda _: type("DiskUsage", (), {"free": 49 * 1024 * 1024})(),
+    )
+
+    removed = main_module.cleanup_generated_storage_before_startup()
+
+    assert removed > 0
+    assert database_path.read_bytes() == b"database"
+    assert (uploaded_dir / "dataset.csv").read_bytes() == b"keep"
+    assert not (backup_dir / "old.sqlite3").exists()
+    assert not (drift_dir / "old.json").exists()
+    assert not (training_dir / "old.csv").exists()
+    assert not (artifact_dir / "old.joblib").exists()
+    assert not (report_dir / "old.json").exists()
 
 
 @pytest.mark.parametrize("delimiter", [",", "\t"])

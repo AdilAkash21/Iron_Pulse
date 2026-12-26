@@ -1,15 +1,24 @@
 import asyncio
 import logging
 import os
+import shutil
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import timedelta
+from pathlib import Path
 
 from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from app.core.config import (
+    ARTIFACTS_DIR,
     CORS_ORIGINS,
+    DATABASE_BACKUP_DIR,
+    DATABASE_PATH,
+    DRIFT_FEED_DIR,
+    LOW_DISK_SPACE_WARNING_BYTES,
     MQTT_CLIENT_ID,
     MQTT_ENABLED,
     MQTT_HOST,
@@ -26,6 +35,7 @@ from app.core.config import (
     MQTT_TOPIC_PREFIX,
     MQTT_USERNAME,
     PREDICTION_INTERVAL_SECONDS,
+    REPORTS_DIR,
     SENSOR_ROLLING_WINDOW_READINGS,
     SENSOR_SUMMARY_FLUSH_SECONDS,
     SENSOR_BUFFER_SECONDS,
@@ -129,8 +139,60 @@ TRAINING_DATA_DIR.mkdir(parents=True, exist_ok=True)
 logger = logging.getLogger(__name__)
 
 
+def _remove_files(directory: Path, *, older_than_days: int | None = None) -> int:
+    if not directory.exists():
+        return 0
+
+    removed_bytes = 0
+    cutoff = None
+    if older_than_days is not None:
+        cutoff = time.time() - timedelta(days=older_than_days).total_seconds()
+
+    for path in sorted(directory.rglob("*"), key=lambda item: str(item), reverse=True):
+        try:
+            if path.is_symlink():
+                size = path.lstat().st_size
+                path.unlink(missing_ok=True)
+                removed_bytes += size
+            elif path.is_file():
+                if cutoff is not None and path.stat().st_mtime >= cutoff:
+                    continue
+                size = path.stat().st_size
+                path.unlink(missing_ok=True)
+                removed_bytes += size
+            elif path.is_dir():
+                try:
+                    path.rmdir()
+                except OSError:
+                    continue
+        except FileNotFoundError:
+            continue
+    return removed_bytes
+
+
+def cleanup_generated_storage_before_startup() -> int:
+    cleanup_bytes = 0
+    cleanup_bytes += _remove_files(DATABASE_BACKUP_DIR)
+    cleanup_bytes += _remove_files(DRIFT_FEED_DIR)
+    cleanup_bytes += _remove_files(TRAINING_DATA_DIR)
+
+    if DATABASE_PATH.parent.exists():
+        disk = shutil.disk_usage(DATABASE_PATH.parent)
+        if disk.free <= LOW_DISK_SPACE_WARNING_BYTES:
+            cleanup_bytes += _remove_files(ARTIFACTS_DIR, older_than_days=30)
+            cleanup_bytes += _remove_files(REPORTS_DIR, older_than_days=30)
+
+    if cleanup_bytes:
+        logger.warning(
+            "Cleaned generated storage before startup",
+            extra={"removed_bytes": cleanup_bytes},
+        )
+    return cleanup_bytes
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+    cleanup_generated_storage_before_startup()
     init_db()
     ensure_legacy_training_records()
     await asyncio.to_thread(recover_interrupted_machine_runtimes)

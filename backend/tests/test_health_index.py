@@ -9,11 +9,14 @@ from app.simulator import MachineSimulator, TelemetryMessage
 def _reading(
     simulator: MachineSimulator,
     timestamp: datetime,
+    *,
+    include_cumulative_tool_wear: bool = False,
 ) -> TelemetryMessage:
     reading = simulator.next_reading()
     reading["timestamp"] = timestamp.isoformat()
-    reading["sensor_values"]["tool_wear_min"] = 0.0
-    reading["model_features"]["Tool wear"] = 0.0
+    if not include_cumulative_tool_wear:
+        reading["sensor_values"]["tool_wear_min"] = 0.0
+        reading["model_features"]["Tool wear"] = 0.0
     return TelemetryMessage.model_validate(reading)
 
 
@@ -144,3 +147,63 @@ def test_health_index_restores_persisted_machine_state() -> None:
     assert observation["previous_health_index"] is not None
     assert observation["baseline_readings"] == 10
     assert observation["elapsed_seconds"] == pytest.approx(5.0)
+
+
+def test_cumulative_tool_wear_does_not_drive_normal_machine_to_end_of_life() -> None:
+    start = datetime.now(timezone.utc) - timedelta(seconds=5 * 270)
+    simulator = MachineSimulator(
+        "MACHINE_001",
+        "L",
+        seed=124,
+        equipment_type="Motor",
+    )
+    tracker = HealthIndexTracker()
+    readings = []
+
+    for index in range(270):
+        reading = _reading(
+            simulator,
+            start + timedelta(seconds=index * 5),
+            include_cumulative_tool_wear=True,
+        )
+        readings.append(reading)
+        observation = tracker.update(reading, readings[-5:])
+
+    assert readings[-1].sensor_values.tool_wear_min > 100
+    assert observation["health_index"] > tracker.config.end_of_life_health_threshold
+    assert "tool_wear_min" not in observation["feature_scores"]
+    assert observation["data_quality"]["excluded_health_index_fields"] == [
+        "tool_wear_min"
+    ]
+    assert observation["rul"]["status"] != "threshold_reached"
+
+
+def test_legacy_health_state_recalibrates_after_health_model_version_change() -> None:
+    start = datetime.now(timezone.utc)
+    simulator = MachineSimulator(
+        "MACHINE_001",
+        "L",
+        seed=125,
+        equipment_type="Motor",
+    )
+    tracker = HealthIndexTracker()
+    readings = []
+    saved_state = None
+    for index in range(11):
+        reading = _reading(simulator, start + timedelta(seconds=index * 5))
+        readings.append(reading)
+        saved_state = tracker.update(reading, readings[-5:])
+
+    assert saved_state is not None
+    legacy_state = {
+        key: value
+        for key, value in saved_state["state"].items()
+        if key != "model_version"
+    }
+    restored = HealthIndexTracker(state_loader=lambda machine_id: legacy_state)
+    reading = _reading(simulator, start + timedelta(seconds=55))
+    observation = restored.update(reading, [reading])
+
+    assert observation["status"] == "calibrating"
+    assert observation["baseline_readings"] == 1
+    assert observation["previous_health_index"] is None

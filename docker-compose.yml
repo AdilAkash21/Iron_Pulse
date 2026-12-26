@@ -1,0 +1,58 @@
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:1883:1883"
+    volumes:
+      - ./mqtt/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mqtt-data:/mosquitto/data
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -h 127.0.0.1 -t '$$SYS/broker/uptime' -C 1 -W 2 >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    working_dir: /app/backend
+    volumes:
+      - .:/app
+      - backend-data:/app/data
+      - backend-artifacts:/app/artifacts
+    environment:
+      ML_UPLOADED_DATA_DIR: /app/data/Uploaded files
+      ML_DATABASE_PATH: /app/data/ml_platform.db
+      ML_DATA_DIR: /app/data
+      ML_ARTIFACTS_DIR: /app/artifacts
+      ML_REPORTS_DIR: /app/artifacts/reports
+      ML_DRIFT_FEED_DIR: /app/data/drift_feed
+      ML_MQTT_HOST: mosquitto
+      ML_MQTT_PORT: 1883
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')\""]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+    ports:
+      - "8000:8000"
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+    ports:
+      - "5173:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  backend-data:
+  backend-artifacts:
+  mqtt-data:

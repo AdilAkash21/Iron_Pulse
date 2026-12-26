@@ -999,9 +999,6 @@ export default function LiveMonitoring() {
     latestReading?.sensor_values,
   )
   const latestPrediction = livePredictions[selectedMachineId] ?? null
-  const hasValidatedRulModel = capabilities?.rul.available === true
-    || latestPrediction?.rul.method === 'validated_simulated_run_to_failure_model'
-  const useSimulatorRulFallback = !hasValidatedRulModel
   const latestRulUnit = latestPrediction?.rul.unit
     ?? [...predictionHistory]
       .reverse()
@@ -1797,40 +1794,37 @@ export default function LiveMonitoring() {
           )}
         <TimeSeriesChart
           title="Remaining useful life"
-          badge={useSimulatorRulFallback
-            ? 'Simulator heuristic'
-            : latestPrediction?.rul.method === 'linear_health_degradation'
-              ? 'Health-index estimate'
-              : 'Trained ML model'}
-          unit={useSimulatorRulFallback ? 'cycles' : latestRulUnit}
-          points={useSimulatorRulFallback
-            ? getSimulationRulPoints((estimate) => estimate.remaining_useful_life_cycles)
-            : getPredictionPoints((item) => item.rul.estimate)}
+          badge={latestPrediction?.rul.method === 'linear_health_degradation'
+            ? 'Health-index estimate'
+            : capabilities?.rul.available
+              || latestPrediction?.rul.method === 'validated_simulated_run_to_failure_model'
+              ? 'Trained ML model'
+              : 'Model unavailable'}
+          unit={latestRulUnit}
+          points={getPredictionPoints((item) => item.rul.estimate)}
           timeWindow={chartTimeWindow}
-          gapThresholdMs={useSimulatorRulFallback
-            ? simulatorGapThresholdMs
-            : predictionGapThresholdMs}
-          description={useSimulatorRulFallback
-            ? 'No compatible trained RUL model is available. Showing simulated remaining life in cycles; this is a simulator heuristic, not a real-equipment estimate.'
-            : latestPrediction?.rul.method === 'linear_health_degradation'
-              ? 'Estimated from the relative Health Index trend; this is not a trained RUL model. Advisory only.'
-              : 'Trained on generated run-to-failure data; estimates cycles from sensor readings. Advisory and not validated on real equipment.'}
-          emptyMessage={useSimulatorRulFallback
-            ? 'No simulator remaining-life estimate is available for this range.'
-            : capabilities?.rul.reason ?? 'No validated RUL history is available.'}
+          gapThresholdMs={predictionGapThresholdMs}
+          description={latestPrediction?.rul.method === 'linear_health_degradation'
+            ? 'Estimated from the relative Health Index trend; this is not a trained RUL model. Advisory only.'
+            : capabilities?.rul.available
+              || latestPrediction?.rul.method === 'validated_simulated_run_to_failure_model'
+              ? 'Trained on generated run-to-failure data; estimates cycles from sensor readings. Advisory and not validated on real equipment.'
+              : 'No compatible trained RUL model is available. Historical points may be prior Health Index estimates; simulator-only remaining life is shown separately.'}
+          emptyMessage={capabilities?.rul.available
+            ? 'No validated RUL history is available.'
+            : capabilities?.rul.reason
+              ?? 'Generate and validate a compatible run-to-failure RUL model to enable live estimates.'}
         />
-        {!useSimulatorRulFallback && (
-          <TimeSeriesChart
-            title="Simulator-only remaining life"
-            badge="Simulator heuristic"
-            unit="cycles"
-            points={getSimulationRulPoints((estimate) => estimate.remaining_useful_life_cycles)}
-            timeWindow={chartTimeWindow}
-            gapThresholdMs={simulatorGapThresholdMs}
-            description="Calculated from simulated wear and scenario state; not a trained model or real-equipment estimate."
-            emptyMessage="Only generated for simulator readings; this is not a trained RUL model."
-          />
-        )}
+        <TimeSeriesChart
+          title="Simulator-only remaining life"
+          badge="Simulator heuristic"
+          unit="cycles"
+          points={getSimulationRulPoints((estimate) => estimate.remaining_useful_life_cycles)}
+          timeWindow={chartTimeWindow}
+          gapThresholdMs={simulatorGapThresholdMs}
+          description="Calculated from simulated wear and scenario state; not a trained model or real-equipment estimate."
+          emptyMessage="Only generated for simulator readings; this is not a trained RUL model."
+        />
       </div>
 
       <div className="live-alert-grid">

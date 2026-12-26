@@ -1,0 +1,93 @@
+metadata:
+  generated: "2026-12-24"
+  source_plan: "plan.md"
+  target_tasks: "plan.md"
+
+summary:
+  total_plan_items: 8
+  covered_plan_items: 8
+  missing_plan_items: 0
+  coverage_percentage: 100.0
+  total_tasks_generated: 42
+  orphan_tasks: 0
+
+phases:
+  - phase_id: "Phase-1"
+    phase_name: "Protected Baseline and Safety"
+    items:
+      - item_id: "1.1"
+        description: "Establish a protected baseline"
+        tasks: ["T001", "T002", "T003", "T004"]
+  - phase_id: "Phase-2"
+    phase_name: "Remove Operations-Only Features"
+    items:
+      - item_id: "2.1"
+        description: "Keep RUL and Health Index; remove drift"
+        tasks: ["T005", "T006", "T007", "T008"]
+      - item_id: "2.2"
+        description: "Remove batch anomaly and forecasting"
+        tasks: ["T009", "T010"]
+      - item_id: "2.3"
+        description: "Remove reports, explainability, and comparison"
+        tasks: ["T011", "T012"]
+  - phase_id: "Phase-3"
+    phase_name: "Simplify Dataset and Classification Flow"
+    items:
+      - item_id: "3.1"
+        description: "Simplify dataset ingestion"
+        tasks: ["T013", "T014", "T015"]
+      - item_id: "3.2"
+        description: "Extract core classification responsibilities"
+        tasks: ["T016", "T017", "T018", "T019"]
+  - phase_id: "Phase-4"
+    phase_name: "Simplify the Operations Frontend"
+    items:
+      - item_id: "4.1"
+        description: "Extract focused operations components"
+        tasks: ["T020", "T021", "T022", "T023", "T024", "T025", "T026", "T027", "T028", "T029"]
+  - phase_id: "Phase-5"
+    phase_name: "Safe Storage Cleanup"
+    items:
+      - item_id: "5.1"
+        description: "Apply model/dataset retention policy"
+        tasks: ["T030", "T031", "T032", "T033", "T034", "T035"]
+  - phase_id: "Phase-6"
+    phase_name: "Final Validation"
+    items:
+      - item_id: "6.1"
+        description: "Run full validation"
+        tasks: ["T036", "T037", "T038", "T039", "T040", "T041", "T042"]
+
+missing_plan_items: []
+orphan_tasks: []
+
+upstream_trace:
+  - plan_item: "1.1"
+    source_requirements: ["REQ-001", "REQ-012", "REQ-013"]
+    tasks: ["T001", "T002", "T003", "T004"]
+    full_trace: "REQ-001,REQ-012,REQ-013 -> 1.1 -> T001-T004"
+  - plan_item: "2.1"
+    source_requirements: ["REQ-004", "REQ-005", "REQ-012"]
+    tasks: ["T005", "T006", "T007", "T008"]
+    full_trace: "REQ-004,REQ-005,REQ-012 -> 2.1 -> T005-T008"
+  - plan_item: "3.2"
+    source_requirements: ["REQ-002", "REQ-004", "REQ-009"]
+    tasks: ["T016", "T017", "T018", "T019"]
+    full_trace: "REQ-002,REQ-004,REQ-009 -> 3.2 -> T016-T019"
+  - plan_item: "4.1"
+    source_requirements: ["REQ-002", "REQ-004", "REQ-010"]
+    tasks: ["T020", "T021", "T022", "T023", "T024", "T025", "T026", "T027", "T028", "T029"]
+    full_trace: "REQ-002,REQ-004,REQ-010 -> 4.1 -> T020-T029"
+  - plan_item: "5.1"
+    source_requirements: ["REQ-011", "REQ-012"]
+    tasks: ["T030", "T031", "T032", "T033", "T034", "T035"]
+    full_trace: "REQ-011,REQ-012 -> 5.1 -> T030-T035"
+  - plan_item: "6.1"
+    source_requirements: ["REQ-001", "REQ-002", "REQ-003", "REQ-004", "REQ-013"]
+    tasks: ["T036", "T037", "T038", "T039", "T040", "T041", "T042"]
+    full_trace: "REQ-001,REQ-002,REQ-003,REQ-004,REQ-013 -> 6.1 -> T036-T042"
+
+validation:
+  passed: true
+  errors: []
+  warnings: []

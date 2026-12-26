@@ -1,0 +1,41 @@
+﻿# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Environment
+.env
+.env.*
+
+# Node
+node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Data / artifacts
+*.db
+*.joblib
+artifacts/models/*.joblib
+artifacts/reports/*.pdf
+/data/training_sets/
+/data/Uploaded files/
+/data/drift_feed/
+/backend/data/raw/
+/backend/*Uploaded files/
+/backend/artifacts/
+/Reports/
+
+# MQTT live deployment secrets
+mqtt/password/passwd
+mqtt/certs/*.crt
+mqtt/certs/*.key
+mqtt/certs/*.pem
+mqtt/certs/*.pfx
+mqtt/certs/*.p12
+
+# OS
+.DS_Store
+Thumbs.db

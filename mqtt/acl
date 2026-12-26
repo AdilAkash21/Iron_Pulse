@@ -1,0 +1,4 @@
+user ironpulse_backend
+topic readwrite #
+
+pattern write ironpulse/machines/%u/telemetry

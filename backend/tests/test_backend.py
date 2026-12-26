@@ -279,6 +279,43 @@ def test_generated_storage_cleanup_preserves_database_and_uploads(tmp_path, monk
     assert not (report_dir / "old.json").exists()
 
 
+def test_generated_storage_cleanup_removes_recent_artifacts_when_still_full(tmp_path, monkeypatch) -> None:
+    import app.main as main_module
+
+    database_path = tmp_path / "ml_platform.db"
+    database_path.write_bytes(b"database")
+    backup_dir = tmp_path / "backups"
+    drift_dir = tmp_path / "drift_feed"
+    training_dir = tmp_path / "training_sets"
+    artifact_dir = tmp_path / "artifacts"
+    report_dir = tmp_path / "reports"
+    for directory in (backup_dir, drift_dir, training_dir, artifact_dir, report_dir):
+        directory.mkdir()
+
+    (artifact_dir / "recent.joblib").write_bytes(b"artifact")
+    (report_dir / "recent.json").write_bytes(b"report")
+
+    monkeypatch.setattr(main_module, "DATABASE_PATH", database_path)
+    monkeypatch.setattr(main_module, "DATABASE_BACKUP_DIR", backup_dir)
+    monkeypatch.setattr(main_module, "DRIFT_FEED_DIR", drift_dir)
+    monkeypatch.setattr(main_module, "ARTIFACTS_DIR", artifact_dir)
+    monkeypatch.setattr(main_module, "REPORTS_DIR", report_dir)
+    monkeypatch.setattr(main_module, "TRAINING_DATA_DIR", training_dir)
+    monkeypatch.setattr(main_module, "LOW_DISK_SPACE_WARNING_BYTES", 50 * 1024 * 1024)
+    monkeypatch.setattr(
+        main_module.shutil,
+        "disk_usage",
+        lambda _: type("DiskUsage", (), {"free": 49 * 1024 * 1024})(),
+    )
+
+    removed = main_module.cleanup_generated_storage_before_startup()
+
+    assert removed > 0
+    assert database_path.read_bytes() == b"database"
+    assert not (artifact_dir / "recent.joblib").exists()
+    assert not (report_dir / "recent.json").exists()
+
+
 @pytest.mark.parametrize("delimiter", [",", "\t"])
 def test_upload_accepts_txt_tabular_files(client, delimiter) -> None:
     filename = f"tabular-{uuid4().hex}.txt"

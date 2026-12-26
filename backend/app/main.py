@@ -181,6 +181,10 @@ def cleanup_generated_storage_before_startup() -> int:
         if disk.free <= LOW_DISK_SPACE_WARNING_BYTES:
             cleanup_bytes += _remove_files(ARTIFACTS_DIR, older_than_days=30)
             cleanup_bytes += _remove_files(REPORTS_DIR, older_than_days=30)
+            disk = shutil.disk_usage(DATABASE_PATH.parent)
+            if disk.free <= LOW_DISK_SPACE_WARNING_BYTES:
+                cleanup_bytes += _remove_files(ARTIFACTS_DIR)
+                cleanup_bytes += _remove_files(REPORTS_DIR)
 
     if cleanup_bytes:
         logger.warning(

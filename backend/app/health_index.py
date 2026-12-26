@@ -10,8 +10,9 @@ from typing import Any, Callable
 from app.simulator import SensorValues, TelemetryMessage
 
 HEALTH_METHOD = "relative_sensor_distance"
-HEALTH_MODEL_VERSION = "health-v1"
+HEALTH_MODEL_VERSION = "health-v2"
 SENSOR_FIELDS = tuple(SensorValues.model_fields)
+HEALTH_INDEX_EXCLUDED_FIELDS = frozenset({"tool_wear_min"})
 
 
 @dataclass(frozen=True)
@@ -81,10 +82,19 @@ class HealthIndexTracker:
             for field_name, value in current_values.items()
             if math.isfinite(value)
         }
+        health_fields = {
+            field_name: value
+            for field_name, value in available_fields.items()
+            if field_name not in HEALTH_INDEX_EXCLUDED_FIELDS
+        }
         data_quality = {
             "available_sensor_count": len(available_fields),
             "sensor_count": len(SENSOR_FIELDS),
             "missing_sensor_count": len(SENSOR_FIELDS) - len(available_fields),
+            "health_index_sensor_count": len(health_fields),
+            "excluded_health_index_fields": sorted(
+                HEALTH_INDEX_EXCLUDED_FIELDS.intersection(available_fields)
+            ),
             "baseline_readings": len(state.baseline_samples),
             "rolling_readings": min(
                 len(recent_readings),
@@ -92,7 +102,7 @@ class HealthIndexTracker:
             ),
         }
 
-        if not available_fields:
+        if not health_fields:
             return self._observation(
                 message,
                 state,
@@ -103,14 +113,14 @@ class HealthIndexTracker:
                 data_quality={
                     **data_quality,
                     "status": "insufficient_data",
-                    "reason": "No finite sensor values were available.",
+                    "reason": "No eligible finite sensor values were available.",
                 },
                 reliability="insufficient_data",
-                reason="No finite sensor values were available for a Health Index.",
+                reason="No eligible finite sensor values were available for a Health Index.",
             )
 
         if len(state.baseline_samples) < self.config.baseline_readings:
-            state.baseline_samples.append(available_fields)
+            state.baseline_samples.append(health_fields)
             if len(state.baseline_samples) >= self.config.baseline_readings:
                 state.baseline = self._build_baseline(state.baseline_samples)
             return self._observation(
@@ -138,7 +148,7 @@ class HealthIndexTracker:
         if not state.baseline:
             state.baseline = self._build_baseline(state.baseline_samples)
         raw_health, feature_scores = self._relative_health(
-            available_fields,
+            health_fields,
             state.baseline,
         )
         if state.health_samples.maxlen != self.config.rolling_window_readings:
@@ -578,6 +588,7 @@ class HealthIndexTracker:
     @staticmethod
     def _export_state(state: _MachineState) -> dict[str, Any]:
         return {
+            "model_version": HEALTH_MODEL_VERSION,
             "baseline_samples": state.baseline_samples,
             "baseline": state.baseline,
             "health_samples": list(state.health_samples),
@@ -596,6 +607,8 @@ class HealthIndexTracker:
 
     @staticmethod
     def _restore_state(saved: dict[str, Any]) -> _MachineState:
+        if saved.get("model_version") != HEALTH_MODEL_VERSION:
+            return _MachineState()
         previous_timestamp = saved.get("previous_timestamp")
         return _MachineState(
             baseline_samples=[

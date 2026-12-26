@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -241,6 +242,17 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     application.state.mqtt_bridge = mqtt_bridge
     sensor_storage_lock = asyncio.Lock()
     application.state.sensor_storage_lock = sensor_storage_lock
+    if os.getenv("ML_SIMULATOR_AUTOSTART", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        await simulator.start()
+        await asyncio.to_thread(
+            update_machine_runtime_statuses,
+            simulator.status()["machines"],
+        )
     alert_stop_event = asyncio.Event()
     alert_task = asyncio.create_task(
         run_alert_monitor(alert_service, alert_stop_event),

@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, inspect, text
 from sqlalchemy import exists, or_
@@ -23,6 +23,7 @@ from app.core.config import (
     DIAGNOSTIC_RETENTION_DAYS,
     DRIFT_FEED_DIR,
     LOW_DISK_SPACE_WARNING_BYTES,
+    RAILWAY_ENVIRONMENT,
     REPORTS_DIR,
     UPLOADED_DATA_DIR,
 )
@@ -1103,6 +1104,11 @@ def storage_status(request: Request) -> dict:
 
 @router.post("/api/storage/backup")
 async def backup_database_endpoint() -> dict:
+    if RAILWAY_ENVIRONMENT:
+        raise HTTPException(
+            status_code=404,
+            detail="Database backups are disabled on the hosted environment.",
+        )
     path = await asyncio.to_thread(create_database_backup)
     return {"status": "completed", "filename": path.name, "size_bytes": path.stat().st_size}
 

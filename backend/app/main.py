@@ -35,6 +35,7 @@ from app.core.config import (
     MQTT_TOPIC_PREFIX,
     MQTT_USERNAME,
     PREDICTION_INTERVAL_SECONDS,
+    RAILWAY_ENVIRONMENT,
     REPORTS_DIR,
     SENSOR_ROLLING_WINDOW_READINGS,
     SENSOR_SUMMARY_FLUSH_SECONDS,
@@ -172,15 +173,11 @@ def _remove_files(directory: Path, *, older_than_days: int | None = None) -> int
 
 def cleanup_generated_storage_before_startup() -> int:
     cleanup_bytes = 0
-    cleanup_bytes += _remove_files(DATABASE_BACKUP_DIR)
-    cleanup_bytes += _remove_files(DRIFT_FEED_DIR)
-    cleanup_bytes += _remove_files(TRAINING_DATA_DIR)
-
-    if DATABASE_PATH.parent.exists():
-        disk = shutil.disk_usage(DATABASE_PATH.parent)
-        if disk.free <= LOW_DISK_SPACE_WARNING_BYTES:
-            cleanup_bytes += _remove_files(ARTIFACTS_DIR, older_than_days=30)
-            cleanup_bytes += _remove_files(REPORTS_DIR, older_than_days=30)
+    if RAILWAY_ENVIRONMENT:
+        cleanup_bytes += _remove_files(DATABASE_BACKUP_DIR)
+        cleanup_bytes += _remove_files(DRIFT_FEED_DIR)
+        cleanup_bytes += _remove_files(REPORTS_DIR, older_than_days=1)
+        if DATABASE_PATH.parent.exists():
             disk = shutil.disk_usage(DATABASE_PATH.parent)
             if disk.free <= LOW_DISK_SPACE_WARNING_BYTES:
                 cleanup_bytes += _remove_files(ARTIFACTS_DIR)
@@ -192,6 +189,23 @@ def cleanup_generated_storage_before_startup() -> int:
             extra={"removed_bytes": cleanup_bytes},
         )
     return cleanup_bytes
+
+
+async def run_live_storage_cleanup(stop_event: asyncio.Event) -> None:
+    if not RAILWAY_ENVIRONMENT:
+        return
+
+    while not stop_event.is_set():
+        try:
+            await asyncio.to_thread(
+                cleanup_generated_storage_before_startup,
+            )
+        except Exception:
+            logger.exception("Live storage cleanup failed.")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=3600)
+        except asyncio.TimeoutError:
+            continue
 
 
 @asynccontextmanager
@@ -340,10 +354,17 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         ),
         name="streaming-storage-worker",
     )
+    live_cleanup_stop_event = asyncio.Event()
+    live_cleanup_task = asyncio.create_task(
+        run_live_storage_cleanup(live_cleanup_stop_event),
+        name="live-storage-cleanup",
+    )
     await prediction_scheduler.start()
     try:
         yield
     finally:
+        live_cleanup_stop_event.set()
+        await live_cleanup_task
         alert_stop_event.set()
         await alert_task
         await simulator.shutdown()

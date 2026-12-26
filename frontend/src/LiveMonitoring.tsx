@@ -21,6 +21,7 @@ const API_BASE_URL = (
   import.meta.env.VITE_API_BASE_URL?.replace(/\/+$/, '')
   || (import.meta.env.DEV ? '' : 'https://ironpulse-production-a506cf20.up.railway.app')
 )
+const LIVE_BACKUPS_DISABLED = !import.meta.env.DEV
 const CHART_FUTURE_PADDING_MS = 20 * 60 * 1000
 const MACHINE_IDS = ['MACHINE_001', 'MACHINE_002', 'MACHINE_003']
 const MACHINE_LABELS: Record<string, string> = {
@@ -2169,9 +2170,11 @@ export default function LiveMonitoring() {
               Available disk space is below the {formatBytes(storage.low_disk_warning_threshold_bytes)} warning threshold.
             </p>
           )}
-          <button type="button" className="secondary-button" disabled={actionBusy} onClick={() => void createBackup()}>
-            Create database backup
-          </button>
+          {!LIVE_BACKUPS_DISABLED && (
+            <button type="button" className="secondary-button" disabled={actionBusy} onClick={() => void createBackup()}>
+              Create database backup
+            </button>
+          )}
         </section>
       </div>
     </section>

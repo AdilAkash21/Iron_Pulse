@@ -135,6 +135,12 @@ CORS_ORIGINS = list(dict.fromkeys(
 ))
 
 DATABASE_PATH = Path(os.environ.get("ML_DATABASE_PATH", str(DATA_DIR / "ml_platform.db")))
+RAILWAY_ENVIRONMENT = bool(
+    os.environ.get("RAILWAY_ENVIRONMENT")
+    or os.environ.get("RAILWAY_PROJECT_ID")
+    or os.environ.get("RAILWAY_SERVICE_ID")
+    or str(DATABASE_PATH).startswith("/app/storage/")
+)
 DATABASE_BACKUP_DIR = Path(
     os.environ.get("ML_DATABASE_BACKUP_DIR", str(DATABASE_PATH.parent / "backups"))
 )

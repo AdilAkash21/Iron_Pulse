@@ -260,6 +260,7 @@ def test_generated_storage_cleanup_preserves_database_and_uploads(tmp_path, monk
     monkeypatch.setattr(main_module, "ARTIFACTS_DIR", artifact_dir)
     monkeypatch.setattr(main_module, "REPORTS_DIR", report_dir)
     monkeypatch.setattr(main_module, "TRAINING_DATA_DIR", training_dir)
+    monkeypatch.setattr(main_module, "RAILWAY_ENVIRONMENT", True)
     monkeypatch.setattr(main_module, "LOW_DISK_SPACE_WARNING_BYTES", 50 * 1024 * 1024)
     monkeypatch.setattr(
         main_module.shutil,
@@ -274,9 +275,43 @@ def test_generated_storage_cleanup_preserves_database_and_uploads(tmp_path, monk
     assert (uploaded_dir / "dataset.csv").read_bytes() == b"keep"
     assert not (backup_dir / "old.sqlite3").exists()
     assert not (drift_dir / "old.json").exists()
-    assert not (training_dir / "old.csv").exists()
+    assert (training_dir / "old.csv").exists()
     assert not (artifact_dir / "old.joblib").exists()
     assert not (report_dir / "old.json").exists()
+
+
+def test_generated_storage_cleanup_is_disabled_for_localhost(tmp_path, monkeypatch) -> None:
+    import app.main as main_module
+
+    backup_dir = tmp_path / "backups"
+    drift_dir = tmp_path / "drift_feed"
+    training_dir = tmp_path / "training_sets"
+    artifact_dir = tmp_path / "artifacts"
+    report_dir = tmp_path / "reports"
+    for directory in (backup_dir, drift_dir, training_dir, artifact_dir, report_dir):
+        directory.mkdir()
+
+    (backup_dir / "local.sqlite3").write_bytes(b"backup")
+    (drift_dir / "local.json").write_bytes(b"drift")
+    (training_dir / "local.csv").write_bytes(b"training")
+    (artifact_dir / "local.joblib").write_bytes(b"artifact")
+    (report_dir / "local.json").write_bytes(b"report")
+
+    monkeypatch.setattr(main_module, "RAILWAY_ENVIRONMENT", False)
+    monkeypatch.setattr(main_module, "DATABASE_BACKUP_DIR", backup_dir)
+    monkeypatch.setattr(main_module, "DRIFT_FEED_DIR", drift_dir)
+    monkeypatch.setattr(main_module, "ARTIFACTS_DIR", artifact_dir)
+    monkeypatch.setattr(main_module, "REPORTS_DIR", report_dir)
+    monkeypatch.setattr(main_module, "TRAINING_DATA_DIR", training_dir)
+
+    removed = main_module.cleanup_generated_storage_before_startup()
+
+    assert removed == 0
+    assert (backup_dir / "local.sqlite3").exists()
+    assert (drift_dir / "local.json").exists()
+    assert (training_dir / "local.csv").exists()
+    assert (artifact_dir / "local.joblib").exists()
+    assert (report_dir / "local.json").exists()
 
 
 def test_generated_storage_cleanup_removes_recent_artifacts_when_still_full(tmp_path, monkeypatch) -> None:
@@ -301,6 +336,7 @@ def test_generated_storage_cleanup_removes_recent_artifacts_when_still_full(tmp_
     monkeypatch.setattr(main_module, "ARTIFACTS_DIR", artifact_dir)
     monkeypatch.setattr(main_module, "REPORTS_DIR", report_dir)
     monkeypatch.setattr(main_module, "TRAINING_DATA_DIR", training_dir)
+    monkeypatch.setattr(main_module, "RAILWAY_ENVIRONMENT", True)
     monkeypatch.setattr(main_module, "LOW_DISK_SPACE_WARNING_BYTES", 50 * 1024 * 1024)
     monkeypatch.setattr(
         main_module.shutil,

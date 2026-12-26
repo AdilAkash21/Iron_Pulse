@@ -1,11 +1,13 @@
 import json
 import sqlite3
+import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -249,6 +251,17 @@ def test_backup_and_restore_preserve_database_snapshot(tmp_path, monkeypatch) ->
     assert integrity == "ok"
     assert len(list((tmp_path / "backups").glob("*.sqlite3"))) == 2
     database_engine.dispose()
+
+
+def test_hosted_database_backup_endpoint_is_disabled(monkeypatch) -> None:
+    monkeypatch.setattr(streaming_storage, "RAILWAY_ENVIRONMENT", True)
+
+    async def exercise() -> None:
+        with pytest.raises(HTTPException) as error:
+            await streaming_storage.backup_database_endpoint()
+        assert getattr(error.value, "status_code", None) == 404
+
+    asyncio.run(exercise())
 
 
 def test_storage_status_reports_buffer_and_database_bytes(tmp_path, monkeypatch) -> None:

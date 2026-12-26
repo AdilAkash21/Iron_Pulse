@@ -2126,52 +2126,6 @@ export default function LiveMonitoring() {
               <small>Derived from simulated wear and scenario state; not a trained RUL model.</small>
             </div>
           )}
-          <div className="live-simulator-training" aria-label="Live simulator model training">
-            <p>
-              Train the live RUL model from built-in simulator histories. Uploaded Operations
-              Dashboard datasets are not used.
-            </p>
-            <button
-              type="button"
-              className="secondary-button"
-              disabled={actionBusy}
-              onClick={() => void runAction(async () => {
-                const result = await fetchJson<{
-                  training: { status?: string }
-                }>('/api/simulator/rul/train', { method: 'POST' })
-                if (result.training?.status !== 'completed') {
-                  throw new Error('Simulator RUL training did not complete successfully.')
-                }
-              }, 'Live simulator RUL model trained and refreshed.')}
-            >
-              Train live simulator RUL model
-            </button>
-            <p>
-              Train the live failure classifier from simulator histories. It is activated only
-              when validation beats its prevalence baseline; Operations models are not used.
-            </p>
-            <button
-              type="button"
-              className="secondary-button"
-              disabled={actionBusy}
-              onClick={() => void runAction(async () => {
-                const result = await fetchJson<{
-                  training: {
-                    status?: string
-                    quality_gate?: { passed?: boolean }
-                  }
-                }>('/api/simulator/failure-classifier/train', { method: 'POST' })
-                if (
-                  result.training?.status !== 'completed'
-                  || result.training.quality_gate?.passed !== true
-                ) {
-                  throw new Error('Simulator classifier did not pass its validation quality gate.')
-                }
-              }, 'Live simulator failure classifier passed validation and refreshed.')}
-            >
-              Train live simulator failure classifier
-            </button>
-          </div>
         </section>
 
         <section className="panel live-storage-panel" aria-labelledby="live-storage-heading">

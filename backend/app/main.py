@@ -45,8 +45,6 @@ from app.core.config import (
     SENSOR_STALE_AFTER_SECONDS,
     SIMULATOR_HISTORY_CLEANUP_INTERVAL_SECONDS,
     SIMULATOR_HISTORY_RETENTION_HOURS,
-    SIMULATOR_IDLE_CHECK_SECONDS,
-    SIMULATOR_IDLE_TIMEOUT_SECONDS,
     TRAINING_DATA_DIR,
 )
 from app.database import init_db
@@ -207,10 +205,7 @@ def cleanup_generated_storage_before_startup() -> int:
     return cleanup_bytes
 
 
-async def run_live_storage_cleanup(
-    stop_event: asyncio.Event,
-    simulator_manager,
-) -> None:
+async def run_live_storage_cleanup(stop_event: asyncio.Event) -> None:
     if not RAILWAY_ENVIRONMENT:
         return
 
@@ -219,12 +214,6 @@ async def run_live_storage_cleanup(
     last_history_cleanup: float | None = None
     while not stop_event.is_set():
         now = loop.time()
-        try:
-            await simulator_manager.stop_if_idle(
-                SIMULATOR_IDLE_TIMEOUT_SECONDS
-            )
-        except Exception:
-            logger.exception("Live simulator idle check failed.")
         if last_file_cleanup is None or now - last_file_cleanup >= 3600:
             try:
                 await asyncio.to_thread(cleanup_generated_storage_before_startup)
@@ -247,7 +236,7 @@ async def run_live_storage_cleanup(
         try:
             await asyncio.wait_for(
                 stop_event.wait(),
-                timeout=SIMULATOR_IDLE_CHECK_SECONDS,
+                timeout=3600,
             )
         except asyncio.TimeoutError:
             continue
@@ -396,10 +385,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     )
     live_cleanup_stop_event = asyncio.Event()
     live_cleanup_task = asyncio.create_task(
-        run_live_storage_cleanup(
-            live_cleanup_stop_event,
-            simulator,
-        ),
+        run_live_storage_cleanup(live_cleanup_stop_event),
         name="live-storage-cleanup",
     )
     await prediction_scheduler.start()

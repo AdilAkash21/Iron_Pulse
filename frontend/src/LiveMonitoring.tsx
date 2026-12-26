@@ -822,35 +822,6 @@ export default function LiveMonitoring() {
 
   useEffect(() => {
     let active = true
-    const sendActivity = () => {
-      void fetchJson('/api/simulator/activity', { method: 'POST' }).catch((requestError) => {
-        if (active) {
-          setError(requestError instanceof Error
-            ? requestError.message
-            : 'Could not refresh simulator activity.')
-        }
-      })
-    }
-    sendActivity()
-    const heartbeat = window.setInterval(sendActivity, 30_000)
-    return () => {
-      active = false
-      window.clearInterval(heartbeat)
-    }
-  }, [])
-
-  useEffect(() => {
-    const stopSimulatorOnPageHide = () => {
-      if (!navigator.sendBeacon(apiUrl('/api/simulator/stop'))) {
-        console.warn('Simulator stop beacon failed; backend idle timeout will stop it.')
-      }
-    }
-    window.addEventListener('pagehide', stopSimulatorOnPageHide)
-    return () => window.removeEventListener('pagehide', stopSimulatorOnPageHide)
-  }, [])
-
-  useEffect(() => {
-    let active = true
     fetchJson<AlertConfiguration>('/api/alerts/config')
       .then((configuration) => {
         if (!active) return

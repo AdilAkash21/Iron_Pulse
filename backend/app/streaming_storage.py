@@ -13,8 +13,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func, inspect, text
-from sqlalchemy import exists, or_
+from sqlalchemy import and_, exists, func, inspect, or_, text
 
 from app.core.config import (
     ARTIFACTS_DIR,
@@ -25,6 +24,7 @@ from app.core.config import (
     LOW_DISK_SPACE_WARNING_BYTES,
     RAILWAY_ENVIRONMENT,
     REPORTS_DIR,
+    SIMULATOR_HISTORY_RETENTION_HOURS,
     UPLOADED_DATA_DIR,
 )
 from app.database import SessionLocal, engine
@@ -202,6 +202,102 @@ def get_machine_runtime_status(machine_ids: list[str]) -> dict[str, dict]:
             }
             for record in records
         }
+    finally:
+        db.close()
+
+
+def cleanup_old_simulator_history(
+    retention_hours: float = SIMULATOR_HISTORY_RETENTION_HOURS,
+) -> dict[str, int]:
+    if retention_hours < 0.25:
+        raise ValueError("Simulator history retention cannot be below 0.25 hours")
+
+    cutoff = (
+        datetime.now(timezone.utc)
+        - timedelta(hours=retention_hours)
+    ).replace(tzinfo=None)
+    db = SessionLocal()
+    try:
+        def delete_expired_history(
+            model,
+            timestamp_column,
+            source_column=None,
+            machine_source: bool = False,
+        ) -> int:
+            latest_query = db.query(
+                model.machine_id.label("machine_id"),
+                func.max(timestamp_column).label("latest_timestamp"),
+            )
+            delete_query = db.query(model)
+            latest_ids_query = db.query(model.id)
+            if machine_source:
+                latest_query = latest_query.join(
+                    MachineRecord,
+                    MachineRecord.machine_id == model.machine_id,
+                )
+                latest_ids_query = latest_ids_query.join(
+                    MachineRecord,
+                    MachineRecord.machine_id == model.machine_id,
+                )
+                simulated_machine_ids = db.query(MachineRecord.machine_id).filter(
+                    MachineRecord.data_source == "simulated"
+                )
+                delete_query = delete_query.filter(
+                    model.machine_id.in_(simulated_machine_ids)
+                )
+            if source_column is not None:
+                latest_query = latest_query.filter(source_column == "simulated")
+                delete_query = delete_query.filter(source_column == "simulated")
+                latest_ids_query = latest_ids_query.filter(
+                    source_column == "simulated"
+                )
+            if machine_source:
+                latest_query = latest_query.filter(
+                    MachineRecord.data_source == "simulated"
+                )
+                latest_ids_query = latest_ids_query.filter(
+                    MachineRecord.data_source == "simulated"
+                )
+            latest_timestamps = latest_query.group_by(model.machine_id).subquery()
+            latest_ids = latest_ids_query.join(
+                latest_timestamps,
+                and_(
+                    model.machine_id == latest_timestamps.c.machine_id,
+                    timestamp_column == latest_timestamps.c.latest_timestamp,
+                ),
+            )
+            return delete_query.filter(
+                timestamp_column < cutoff,
+                ~model.id.in_(latest_ids),
+            ).delete(synchronize_session=False)
+
+        removed = {
+            "raw_sensor_readings": delete_expired_history(
+                RawSensorReadingRecord,
+                RawSensorReadingRecord.reading_timestamp,
+                source_column=RawSensorReadingRecord.data_source,
+            ),
+            "streaming_predictions": delete_expired_history(
+                StreamingPredictionRecord,
+                StreamingPredictionRecord.prediction_timestamp,
+                source_column=StreamingPredictionRecord.data_source,
+            ),
+            "machine_health": delete_expired_history(
+                MachineHealthRecord,
+                MachineHealthRecord.observation_timestamp,
+                source_column=MachineHealthRecord.data_source,
+            ),
+            "sensor_summaries": delete_expired_history(
+                SensorSummaryRecord,
+                SensorSummaryRecord.interval_end,
+                machine_source=True,
+            ),
+        }
+        db.commit()
+        return removed
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
 

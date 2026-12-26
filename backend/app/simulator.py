@@ -4,6 +4,7 @@ import math
 import os
 import random
 import re
+import time
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -685,6 +686,7 @@ class _MachineState:
     paused: bool = False
     last_error: str | None = None
     task: asyncio.Task[None] | None = None
+    last_activity: float = field(default_factory=time.monotonic)
     wake_event: asyncio.Event = field(default_factory=asyncio.Event)
     resume_event: asyncio.Event = field(default_factory=asyncio.Event)
     latest_reading: dict | None = None
@@ -741,6 +743,7 @@ class SimulatorManager:
             state.running = True
             state.paused = False
             state.last_error = None
+            state.last_activity = time.monotonic()
             state.resume_event.set()
             state.task = asyncio.create_task(
                 self._run_machine(state),
@@ -760,6 +763,23 @@ class SimulatorManager:
                 tasks.append(state.task)
         if tasks:
             await asyncio.gather(*tasks)
+        return self.status()
+
+    async def stop_if_idle(self, timeout_seconds: int) -> dict:
+        now = time.monotonic()
+        stopped_ids: list[str] = []
+        for state in self._machines.values():
+            if state.running and now - state.last_activity >= timeout_seconds:
+                stopped_ids.append(state.simulator.machine_id)
+        for machine_id in stopped_ids:
+            await self.stop(machine_id)
+        return self.status()
+
+    def touch_activity(self) -> dict:
+        activity_time = time.monotonic()
+        for state in self._machines.values():
+            if state.running:
+                state.last_activity = activity_time
         return self.status()
 
     async def restart(self, machine_id: str | None = None) -> dict:
@@ -961,6 +981,11 @@ async def stop_simulator(request: Request, machine_id: str | None = None) -> dic
     if machine_id is not None:
         _validate_machine(manager, machine_id)
     return await _record_and_include_machine_runtime(await manager.stop(machine_id))
+
+
+@router.post("/api/simulator/activity")
+def simulator_activity(request: Request) -> dict:
+    return _manager(request).touch_activity()
 
 
 @router.post("/api/simulator/restart")

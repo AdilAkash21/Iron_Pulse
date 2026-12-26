@@ -20,6 +20,18 @@ REPORTS_DIR = Path(os.environ.get("ML_REPORTS_DIR", str(PROJECT_DIR / "Reports")
 TRAINING_DATA_DIR = DATA_DIR / "training_sets"
 DRIFT_FEED_DIR = Path(os.environ.get("ML_DRIFT_FEED_DIR", str(DATA_DIR / "drift_feed")))
 DRIFT_POLL_INTERVAL_SECONDS = int(os.environ.get("ML_DRIFT_POLL_INTERVAL_SECONDS", "60"))
+SIMULATOR_IDLE_TIMEOUT_SECONDS = int(
+    os.environ.get("ML_SIMULATOR_IDLE_TIMEOUT_SECONDS", "900")
+)
+SIMULATOR_HISTORY_RETENTION_HOURS = float(
+    os.environ.get("ML_SIMULATOR_HISTORY_RETENTION_HOURS", "3")
+)
+SIMULATOR_HISTORY_CLEANUP_INTERVAL_SECONDS = 3 * 60 * 60
+SIMULATOR_IDLE_CHECK_SECONDS = 60
+if SIMULATOR_IDLE_TIMEOUT_SECONDS < 60:
+    raise ValueError("ML_SIMULATOR_IDLE_TIMEOUT_SECONDS cannot be below 60 seconds")
+if SIMULATOR_HISTORY_RETENTION_HOURS < 0.25:
+    raise ValueError("ML_SIMULATOR_HISTORY_RETENTION_HOURS cannot be below 0.25 hours")
 MQTT_ENABLED_VALUE = os.environ.get("ML_MQTT_ENABLED", "true").strip().lower()
 if MQTT_ENABLED_VALUE not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
     raise ValueError("ML_MQTT_ENABLED must be a boolean value")

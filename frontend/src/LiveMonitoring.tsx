@@ -22,6 +22,7 @@ const API_BASE_URL = (
   || (import.meta.env.DEV ? '' : 'https://ironpulse-production-a506cf20.up.railway.app')
 )
 const LIVE_BACKUPS_DISABLED = !import.meta.env.DEV
+const LIVE_SIMULATOR_RESTART_DISABLED = !import.meta.env.DEV
 const CHART_FUTURE_PADDING_MS = 20 * 60 * 1000
 const MACHINE_IDS = ['MACHINE_001', 'MACHINE_002', 'MACHINE_003']
 const MACHINE_LABELS: Record<string, string> = {
@@ -821,6 +822,35 @@ export default function LiveMonitoring() {
 
   useEffect(() => {
     let active = true
+    const sendActivity = () => {
+      void fetchJson('/api/simulator/activity', { method: 'POST' }).catch((requestError) => {
+        if (active) {
+          setError(requestError instanceof Error
+            ? requestError.message
+            : 'Could not refresh simulator activity.')
+        }
+      })
+    }
+    sendActivity()
+    const heartbeat = window.setInterval(sendActivity, 30_000)
+    return () => {
+      active = false
+      window.clearInterval(heartbeat)
+    }
+  }, [])
+
+  useEffect(() => {
+    const stopSimulatorOnPageHide = () => {
+      if (!navigator.sendBeacon(apiUrl('/api/simulator/stop'))) {
+        console.warn('Simulator stop beacon failed; backend idle timeout will stop it.')
+      }
+    }
+    window.addEventListener('pagehide', stopSimulatorOnPageHide)
+    return () => window.removeEventListener('pagehide', stopSimulatorOnPageHide)
+  }, [])
+
+  useEffect(() => {
+    let active = true
     fetchJson<AlertConfiguration>('/api/alerts/config')
       .then((configuration) => {
         if (!active) return
@@ -1423,7 +1453,7 @@ export default function LiveMonitoring() {
             </div>
           </div>
           <div className="live-button-row">
-            {(['start', 'restart', 'pause', 'resume', 'stop'] as const).map((action) => (
+            {(['start', 'pause', 'resume', 'stop'] as const).map((action) => (
               <button
                 key={action}
                 type="button"
@@ -1434,6 +1464,16 @@ export default function LiveMonitoring() {
                 {action[0].toUpperCase() + action.slice(1)}
               </button>
             ))}
+            {!LIVE_SIMULATOR_RESTART_DISABLED && (
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={actionBusy}
+                onClick={() => void simulatorAction('restart')}
+              >
+                Restart
+              </button>
+            )}
           </div>
           <div className="live-button-row">
             <button

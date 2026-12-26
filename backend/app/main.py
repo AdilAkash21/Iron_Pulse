@@ -43,6 +43,10 @@ from app.core.config import (
     SENSOR_MAX_READINGS_PER_MACHINE,
     SENSOR_REQUIRED_WINDOW_SECONDS,
     SENSOR_STALE_AFTER_SECONDS,
+    SIMULATOR_HISTORY_CLEANUP_INTERVAL_SECONDS,
+    SIMULATOR_HISTORY_RETENTION_HOURS,
+    SIMULATOR_IDLE_CHECK_SECONDS,
+    SIMULATOR_IDLE_TIMEOUT_SECONDS,
     TRAINING_DATA_DIR,
 )
 from app.database import init_db
@@ -94,6 +98,7 @@ from app.prediction_scheduler import (
 )
 from app.records_api import router as records_router
 from app.streaming_storage import (
+    cleanup_old_simulator_history,
     finish_streaming_session,
     record_machine_operating_status,
     load_latest_health_state,
@@ -138,6 +143,17 @@ from app.training_records import ensure_legacy_training_records, run_recorded_tr
 
 TRAINING_DATA_DIR.mkdir(parents=True, exist_ok=True)
 logger = logging.getLogger(__name__)
+
+
+def simulator_autostart_enabled() -> bool:
+    if RAILWAY_ENVIRONMENT:
+        return False
+    return os.getenv("ML_SIMULATOR_AUTOSTART", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
 def _remove_files(directory: Path, *, older_than_days: int | None = None) -> int:
@@ -191,19 +207,48 @@ def cleanup_generated_storage_before_startup() -> int:
     return cleanup_bytes
 
 
-async def run_live_storage_cleanup(stop_event: asyncio.Event) -> None:
+async def run_live_storage_cleanup(
+    stop_event: asyncio.Event,
+    simulator_manager,
+) -> None:
     if not RAILWAY_ENVIRONMENT:
         return
 
+    loop = asyncio.get_running_loop()
+    last_file_cleanup: float | None = None
+    last_history_cleanup: float | None = None
     while not stop_event.is_set():
+        now = loop.time()
         try:
-            await asyncio.to_thread(
-                cleanup_generated_storage_before_startup,
+            await simulator_manager.stop_if_idle(
+                SIMULATOR_IDLE_TIMEOUT_SECONDS
             )
         except Exception:
-            logger.exception("Live storage cleanup failed.")
+            logger.exception("Live simulator idle check failed.")
+        if last_file_cleanup is None or now - last_file_cleanup >= 3600:
+            try:
+                await asyncio.to_thread(cleanup_generated_storage_before_startup)
+                last_file_cleanup = now
+            except Exception:
+                logger.exception("Live generated-storage cleanup failed.")
+        if (
+            last_history_cleanup is None
+            or now - last_history_cleanup
+            >= SIMULATOR_HISTORY_CLEANUP_INTERVAL_SECONDS
+        ):
+            try:
+                await asyncio.to_thread(
+                    cleanup_old_simulator_history,
+                    SIMULATOR_HISTORY_RETENTION_HOURS,
+                )
+                last_history_cleanup = now
+            except Exception:
+                logger.exception("Live simulator history cleanup failed.")
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=3600)
+            await asyncio.wait_for(
+                stop_event.wait(),
+                timeout=SIMULATOR_IDLE_CHECK_SECONDS,
+            )
         except asyncio.TimeoutError:
             continue
 
@@ -327,12 +372,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     application.state.mqtt_bridge = mqtt_bridge
     sensor_storage_lock = asyncio.Lock()
     application.state.sensor_storage_lock = sensor_storage_lock
-    if os.getenv("ML_SIMULATOR_AUTOSTART", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }:
+    if simulator_autostart_enabled():
         await simulator.start()
         await asyncio.to_thread(
             update_machine_runtime_statuses,
@@ -356,7 +396,10 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     )
     live_cleanup_stop_event = asyncio.Event()
     live_cleanup_task = asyncio.create_task(
-        run_live_storage_cleanup(live_cleanup_stop_event),
+        run_live_storage_cleanup(
+            live_cleanup_stop_event,
+            simulator,
+        ),
         name="live-storage-cleanup",
     )
     await prediction_scheduler.start()

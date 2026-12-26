@@ -484,6 +484,113 @@ def test_minute_summary_persistence_merges_restart_fragments_idempotently(
     assert record.valid_measurements == 3
 
 
+def test_simulator_history_cleanup_keeps_latest_and_real_machine_history(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    _, database_engine = _isolated_storage(tmp_path, monkeypatch)
+    db = streaming_storage.SessionLocal()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    old = now - timedelta(hours=5)
+    try:
+        db.add_all(
+            [
+                MachineRecord(machine_id="SIM_001", data_source="simulated"),
+                MachineRecord(machine_id="SIM_002", data_source="simulated"),
+                MachineRecord(machine_id="REAL_001", data_source="sensor"),
+            ]
+        )
+        db.add_all(
+            [
+                StreamingSessionRecord(id="session-sim-1", data_source="simulated"),
+                StreamingSessionRecord(id="session-sim-2", data_source="simulated"),
+                StreamingSessionRecord(id="session-real", data_source="sensor"),
+            ]
+        )
+        db.flush()
+        histories = (
+            ("SIM_001", "session-sim-1", "simulated", [old, now]),
+            ("SIM_002", "session-sim-2", "simulated", [old]),
+            ("REAL_001", "session-real", "sensor", [old]),
+        )
+        for machine_id, session_id, data_source, timestamps in histories:
+            for sequence_number, timestamp in enumerate(timestamps, start=1):
+                db.add(
+                    RawSensorReadingRecord(
+                        machine_id=machine_id,
+                        sequence_number=sequence_number,
+                        reading_timestamp=timestamp,
+                        data_source=data_source,
+                        payload_json="{}",
+                        readings_json="{}",
+                    )
+                )
+                db.add(
+                    StreamingPredictionRecord(
+                        session_id=session_id,
+                        machine_id=machine_id,
+                        sequence_number=sequence_number,
+                        prediction_timestamp=timestamp,
+                        data_source=data_source,
+                        prediction_status="completed",
+                        result_json="{}",
+                    )
+                )
+                db.add(
+                    MachineHealthRecord(
+                        session_id=session_id,
+                        machine_id=machine_id,
+                        sequence_number=sequence_number,
+                        observation_timestamp=timestamp,
+                        data_source=data_source,
+                        status="completed",
+                        degradation_trend="stable",
+                        baseline_status="relative_reference",
+                        method="relative_sensor_distance",
+                        model_version="health-v1",
+                        reliability="relative_estimate",
+                        observation_json="{}",
+                        state_json="{}",
+                    )
+                )
+                db.add(
+                    SensorSummaryRecord(
+                        machine_id=machine_id,
+                        session_id=session_id,
+                        interval_start=timestamp - timedelta(minutes=1),
+                        interval_end=timestamp,
+                        valid_measurements=1,
+                        summary_json="{}",
+                    )
+                )
+        db.commit()
+    finally:
+        db.close()
+
+    removed = streaming_storage.cleanup_old_simulator_history(retention_hours=3)
+
+    db = streaming_storage.SessionLocal()
+    try:
+        for model in (
+            RawSensorReadingRecord,
+            StreamingPredictionRecord,
+            MachineHealthRecord,
+            SensorSummaryRecord,
+        ):
+            for machine_id in ("SIM_001", "SIM_002", "REAL_001"):
+                assert db.query(model).filter_by(machine_id=machine_id).count() == 1
+    finally:
+        db.close()
+        database_engine.dispose()
+
+    assert removed == {
+        "raw_sensor_readings": 1,
+        "streaming_predictions": 1,
+        "machine_health": 1,
+        "sensor_summaries": 1,
+    }
+
+
 def test_clear_machine_history_removes_only_selected_machine_records(
     tmp_path,
     monkeypatch,

@@ -9,6 +9,7 @@ from pydantic import ValidationError
 import pytest
 
 from app import streaming_storage
+from app.main import simulator_autostart_enabled
 from app.database import Base
 from app.models import MachineRecord
 from app.prediction_scheduler import LivePredictionEventHub
@@ -304,6 +305,55 @@ def test_machine_controls_are_independent_and_pause_resume_works() -> None:
         await simulator.shutdown()
 
     asyncio.run(exercise())
+
+
+def test_simulator_idle_timeout_uses_client_activity_not_generated_readings() -> None:
+    async def exercise() -> None:
+        simulator = SimulatorManager(interval_seconds=0.1, seed=7)
+        await simulator.start("MACHINE_001")
+        state = simulator._machines["MACHINE_001"]
+        started_activity = state.last_activity
+
+        await asyncio.sleep(0.12)
+        assert state.last_activity == started_activity
+
+        state.last_activity -= 120
+        simulator.touch_activity()
+        await simulator.stop_if_idle(timeout_seconds=60)
+        assert simulator.status("MACHINE_001")["machines"][0]["state"] == "running"
+
+        state.last_activity -= 120
+        await simulator.stop_if_idle(timeout_seconds=60)
+        assert simulator.status("MACHINE_001")["machines"][0]["state"] == "stopped"
+        await simulator.shutdown()
+
+    asyncio.run(exercise())
+
+
+def test_simulator_autostart_is_disabled_on_railway(monkeypatch) -> None:
+    monkeypatch.setattr("app.main.RAILWAY_ENVIRONMENT", True)
+    monkeypatch.setenv("ML_SIMULATOR_AUTOSTART", "true")
+    assert simulator_autostart_enabled() is False
+
+    monkeypatch.setattr("app.main.RAILWAY_ENVIRONMENT", False)
+    assert simulator_autostart_enabled() is True
+
+
+def test_simulator_activity_endpoint_refreshes_active_machine_lease() -> None:
+    simulator = SimulatorManager(interval_seconds=0.1, seed=7)
+    state = simulator._machines["MACHINE_001"]
+    state.running = True
+    state.last_activity -= 120
+    previous_activity = state.last_activity
+    api = FastAPI()
+    api.include_router(simulator_router)
+    api.state.simulator = simulator
+
+    with TestClient(api) as client:
+        response = client.post("/api/simulator/activity")
+
+    assert response.status_code == 200
+    assert state.last_activity > previous_activity
 
 
 def test_simulator_interval_update_wakes_the_existing_machine_loop() -> None:

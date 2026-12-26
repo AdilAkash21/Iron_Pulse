@@ -11,6 +11,7 @@ COPY backend/app ./app
 COPY data/Default.csv /app/data/Default.csv
 
 ENV ML_DATABASE_PATH=/app/storage/ml_platform.db \
+    ML_SIMULATOR_AUTOSTART=true \
     ML_UPLOADED_DATA_DIR="/app/storage/Uploaded files" \
     ML_ARTIFACTS_DIR=/app/storage/artifacts \
     ML_REPORTS_DIR=/app/storage/reports \
